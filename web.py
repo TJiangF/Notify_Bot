@@ -1132,16 +1132,35 @@ def render_user_register(err="", email="", name=""):
     return _auth_page("注册", body)
 
 
-def render_user_login(err="", email=""):
+def render_user_login(err="", email="", notice=""):
     err_html = f'<div style="color:#dc2626;font-size:13px;margin-bottom:10px">{esc(err)}</div>' if err else ""
-    body = f'''{err_html}
+    notice_html = (f'<div style="color:#0f7a45;background:#ecfdf3;border:1px solid #abefc6;'
+                   f'border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px">{esc(notice)}</div>'
+                   if notice else "")
+    body = f'''{err_html}{notice_html}
 <form method="post" action="/login">
   <label class="f">邮箱</label><input name="email" type="email" value="{esc(email)}" required>
   <label class="f">密码</label><input name="pw" type="password" required>
   <p><button style="width:100%;margin-top:16px">登录</button></p>
 </form>
-<div class="muted" style="margin-top:14px">还没有账号？<a href="/register">去注册</a>　｜　<a href="/">返回报表</a></div>'''
+<div class="muted" style="margin-top:14px">还没有账号？<a href="/register">去注册</a>　｜　<a href="/forgot">忘记密码</a>　｜　<a href="/">返回报表</a></div>'''
     return _auth_page("登录", body)
+
+
+def render_user_forgot(err="", email=""):
+    err_html = f'<div style="color:#dc2626;font-size:13px;margin-bottom:10px">{esc(err)}</div>' if err else ""
+    body = f'''{err_html}
+<div style="background:#fff7e6;border:1px solid #ffd591;color:#ad6800;border-radius:10px;padding:11px 13px;font-size:13px;line-height:1.7;margin-bottom:14px">
+  <b>重置密码：</b>输入注册账号并设置新密码即可重置，无需邮箱验证码。为防止滥用，同一 IP 每天最多尝试 5 次。
+</div>
+<form method="post" action="/forgot">
+  <label class="f">注册邮箱（账号）</label><input name="email" type="email" value="{esc(email)}" required>
+  <label class="f">新密码（至少 6 位）</label><input name="pw" type="password" required>
+  <label class="f">确认新密码</label><input name="pw2" type="password" required>
+  <p><button style="width:100%;margin-top:16px">重置密码</button></p>
+</form>
+<div class="muted" style="margin-top:14px">想起密码了？<a href="/login">返回登录</a>　｜　<a href="/">返回报表</a></div>'''
+    return _auth_page("忘记密码", body)
 
 
 def _extract_sc(s):
@@ -1381,7 +1400,34 @@ def user_register(request: Request, email: str = Form(""), name: str = Form(""),
 def user_login_page(request: Request):
     if _logged_user(request):
         return RedirectResponse("/account", status_code=303)
-    return HTMLResponse(render_user_login())
+    notice = "密码已重置，请使用新密码登录" if request.query_params.get("reset") == "1" else ""
+    return HTMLResponse(render_user_login("", "", notice))
+
+
+@app.get("/forgot", response_class=HTMLResponse)
+def user_forgot_page(request: Request):
+    if _logged_user(request):
+        return RedirectResponse("/account", status_code=303)
+    return HTMLResponse(render_user_forgot())
+
+
+@app.post("/forgot")
+def user_forgot(request: Request, email: str = Form(""), pw: str = Form(""), pw2: str = Form("")):
+    email = email.strip().lower()
+    ip = _client_ip(request)
+    if not U.valid_email(email):
+        return HTMLResponse(render_user_forgot("请输入正确的邮箱账号", email))
+    if not U.reset_allowed(ip):
+        return HTMLResponse(render_user_forgot("今天重置次数过多，请明天再试", email))
+    U.reset_record(ip)
+    if not U.get_user(email):
+        return HTMLResponse(render_user_forgot("该账号不存在，请检查后重试", email))
+    if len(pw) < 6:
+        return HTMLResponse(render_user_forgot("新密码至少 6 位", email))
+    if pw != pw2:
+        return HTMLResponse(render_user_forgot("两次密码不一致", email))
+    U.set_password(email, pw)
+    return RedirectResponse("/login?reset=1", status_code=303)
 
 
 @app.post("/login")

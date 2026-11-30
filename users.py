@@ -11,6 +11,8 @@ DATA = os.path.join(BASE, "data")
 USERS_FILE = os.path.join(DATA, "users.json")
 REG_FILE = os.path.join(DATA, "reg_ip.json")
 QUOTA_FILE = os.path.join(DATA, "geo_quota.json")
+RESET_FILE = os.path.join(DATA, "reset_ip.json")
+RESET_DAILY_LIMIT = 5
 BJ = timezone(timedelta(hours=8))
 
 
@@ -112,6 +114,38 @@ def create_user(email, pw, name):
     d[email] = u
     save_users(d)
     return u
+
+
+def set_password(email, pw):
+    d = load_users()
+    email = (email or "").strip().lower()
+    u = d.get(email)
+    if not u:
+        return None
+    salt, h = hash_pw(pw)
+    u["salt"] = salt
+    u["pw"] = h
+    u["pw_reset_at"] = now_bj().isoformat(timespec="seconds")
+    save_users(d)
+    return u
+
+
+def reset_allowed(ip, limit=RESET_DAILY_LIMIT):
+    d = _load(RESET_FILE, {})
+    rec = d.get(ip) or {}
+    return int(rec.get(today()) or 0) < limit
+
+
+def reset_record(ip):
+    d = _load(RESET_FILE, {})
+    rec = d.get(ip) or {}
+    rec[today()] = int(rec.get(today()) or 0) + 1
+    cutoff = (now_bj() - timedelta(days=7)).strftime("%Y-%m-%d")
+    for k in list(rec):
+        if k < cutoff:
+            rec.pop(k, None)
+    d[ip] = rec
+    _save(RESET_FILE, d)
 
 
 def update_user(email, **fields):
