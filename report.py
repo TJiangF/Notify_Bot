@@ -131,6 +131,21 @@ def esc(s):
             .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
 
 
+def amap_url(name, addr):
+    q = " ".join(p for p in [str(name or "").strip(), str(addr or "").strip()] if p)
+    return ("https://uri.amap.com/search?keyword=" + quote(q) +
+            "&city=" + quote("上海") + "&view=map&src=tfworks&coordinate=gaode&callnative=0")
+
+
+def addr_link(name, addr, cls=""):
+    a = str(addr or "").strip()
+    if not a:
+        return "—"
+    c = f' class="{cls}"' if cls else ""
+    return (f'<a{c} href="{esc(amap_url(name, a))}" target="_blank" rel="noopener" '
+            f'onclick="event.stopPropagation()" title="在高德地图中查看">{esc(a)}</a>')
+
+
 def dtag(v):
     if v > 0:
         return f'<span class="up">+{v}</span>'
@@ -190,7 +205,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
         tag = "🆕 " if str(n.get("id")) not in prev_notice_ids else ""
         nrows.append(
             f'<tr><td>{tag}{esc(n.get("name"))}</td><td>{esc(n.get("supply_date"))}</td>'
-            f'<td>{esc(n.get("rent"))}</td><td>{esc(n.get("addr"))}</td>'
+            f'<td>{esc(n.get("rent"))}</td><td>{addr_link(n.get("name"), n.get("addr"), "addr-link")}</td>'
             f'<td>{esc(n.get("tel"))}</td><td>{esc(n.get("org"))}</td></tr>')
     notice_table = "\n".join(nrows) or '<tr><td colspan="6">暂无预告</td></tr>'
 
@@ -248,7 +263,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
             return f'<div class="grp"><h4>{title}</h4><ul>' + "".join(lis) + "</ul></div>"
 
         h.append(grp(f"🆕 新增（{len(new)}）", [
-            f'<li data-d="{esc(x["district"])}"><b>{link(x)}</b>（{esc(x["district"])}）　{esc(x.get("addr"))}　电话 {esc(x.get("tel"))}</li>'
+            f'<li data-d="{esc(x["district"])}"><b>{link(x)}</b>（{esc(x["district"])}）　{addr_link(x.get("name"), x.get("addr"), "addr-link")}　电话 {esc(x.get("tel"))}</li>'
             for x in new]))
         h.append(grp(f"❌ 下架（{len(gone)}）", [
             f'<li data-d="{esc(x["district"])}">{link(x)}（{esc(x["district"])}）</li>'
@@ -368,7 +383,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
                 f'<li class="pditem" id="house-ssb-{esc(str(x.get("id")))}" data-key="ssb:{esc(str(x.get("id")))}" data-name="{esc(x["name"])}" data-pmin="{pmin}" data-pmax="{pmax}" data-tags="{esc(tags_attr)}" data-door="{esc(door_key)}" data-d="{esc(district)}" data-metro="{esc(metro_attr)}">'
                 f'<div class="pdhead"><span class="pdname">{esc(x["name"])}{badges}{hb}{he}'
                 f'<span class="pdkz">{mlabel} {x["online"]} 套</span></span>'
-                f'<span class="pdheadright"><span class="pdright">{esc(x.get("addr"))}　·　{esc(x.get("tel"))}</span>'
+                f'<span class="pdheadright"><span class="pdright">{addr_link(x.get("name"), x.get("addr"), "addr-link")}　·　{esc(x.get("tel"))}</span>'
                 f'<button type="button" class="cmp-add" onclick="addCompare(event,this)">加入比较</button></span></div>')
             if detail_allowed:
                 det = (
@@ -464,7 +479,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
                 f'<li class="pditem" id="house-pd-{esc(str(x.get("id")))}" data-key="pd:{esc(str(x.get("id")))}" data-name="{esc(x["name"])}" data-pmin="{pmin}" data-pmax="{pmax}" data-metro="{esc(metro_key)}" data-status="{esc(status)}" data-fy="{esc(fyc)}">'
                 f'<div class="pdhead"><span class="pdname">{esc(x["name"])}{badge}{hb}{he}'
                 f'<span class="pdkz">{mlabel} {x["kzts"]} 套</span></span>'
-                f'<span class="pdheadright"><span class="pdright">{esc(x.get("addr"))}　·　{esc(x.get("tel"))}</span>'
+                f'<span class="pdheadright"><span class="pdright">{addr_link(x.get("name"), x.get("addr"), "addr-link")}　·　{esc(x.get("tel"))}</span>'
                 f'<button type="button" class="cmp-add" onclick="addCompare(event,this)">加入比较</button></span></div>')
             if detail_allowed:
                 det = (
@@ -661,6 +676,8 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
  .sug-item.muted{{color:#999;cursor:default}}
  .pdheadright{{display:flex;align-items:center;gap:10px;margin-left:auto}}
  .pdright{{color:#888;text-align:right;font-size:12px}}
+ .addr-link{{color:#2563eb;text-decoration:none}}
+ .addr-link:hover{{text-decoration:underline}}
  .cmp-add{{font-size:12px;padding:3px 10px;border:1px solid #2563eb;color:#2563eb;background:#fff;border-radius:14px;cursor:pointer;white-space:nowrap}}
  .cmp-add:hover{{background:#2563eb;color:#fff}}
  .cmp-fab{{position:fixed;right:18px;bottom:18px;z-index:90;background:#2563eb;color:#fff;border:0;border-radius:26px;padding:14px 26px;box-shadow:0 6px 18px rgba(37,99,235,.45);cursor:pointer;font-size:15px;text-decoration:none;display:inline-flex;align-items:center;gap:6px}}
@@ -1421,6 +1438,10 @@ function markMapMetro(lines, station){{
   var rec=document.getElementById('map_mrec');
   if(rec) rec.textContent=found.length?('推荐：'+found.join('、')+(station?('（'+station+'）'):'')):'';
 }}
+function amapSearchUrl(name, addr){{
+  var q=((name||'')+' '+(addr||'')).trim();
+  return 'https://uri.amap.com/search?keyword='+encodeURIComponent(q)+'&city='+encodeURIComponent('上海')+'&view=map&src=tfworks&coordinate=gaode&callnative=0';
+}}
 function routeUrl(h, origin, fromName){{
   var from = origin ? (origin.lng+','+origin.lat+','+encodeURIComponent(fromName||'搜索地址')) : '';
   var to = h.lng+','+h.lat+','+encodeURIComponent(((h.name||'')+' '+(h.addr||'')).trim());
@@ -1466,7 +1487,8 @@ function doFind(){{
       var d=(h.dist<1000)?(h.dist+'米'):((h.dist/1000).toFixed(2)+'公里');
       var hlines=(h.lines||[]).join('、');
       var rurl=routeUrl(h, o, qName);
-      var info='<div style="font-size:13px;line-height:1.7;min-width:180px"><b>'+jesc(h.name)+'</b><br>'+jesc(h.addr)+'<br>来源：'+h.src+' ｜ 距离 '+d+'<br>在售/可租 '+h.val+' 套 ｜ '+jesc(h.rent||'')+(hlines?('<br>地铁 '+jesc(hlines)):'')+'<br><a href="'+rurl+'" target="_blank" rel="noopener" style="color:#2563eb">高德路线</a></div>';
+      var addrUrl=amapSearchUrl(h.name,h.addr);
+      var info='<div style="font-size:13px;line-height:1.7;min-width:180px"><b>'+jesc(h.name)+'</b><br><a href="'+addrUrl+'" target="_blank" rel="noopener" style="color:#2563eb;text-decoration:none">'+jesc(h.addr)+'</a><br>来源：'+h.src+' ｜ 距离 '+d+'<br>在售/可租 '+h.val+' 套 ｜ '+jesc(h.rent||'')+(hlines?('<br>地铁 '+jesc(hlines)):'')+'<br><a href="'+rurl+'" target="_blank" rel="noopener" style="color:#2563eb">高德路线</a></div>';
       mk.infoWindow=new AMap.InfoWindow({{content:info,offset:new AMap.Pixel(0,-30)}});
       mk.on('click',function(){{ mk.infoWindow.open(mp,mk.getPosition()); }});
       mk.setMap(mp);
@@ -1552,7 +1574,8 @@ function renderMapList(hs, origin, fromName){{
     var key=(x.src==='随申办'?'ssb:':'pd:')+x.id;
     var lines=(x.lines||[]).join('、');
     var rurl=routeUrl(x, origin, fromName);
-    h+='<div class="mapitem"><span class="mapidx">'+(i+1)+'</span><div style="flex:1;min-width:0"><div class="mapname">'+jesc(x.name)+'<span class="maptag '+cls+'">'+x.src+'</span></div><div class="mapmeta">'+jesc(x.addr)+' ｜ 距离 '+d+' ｜ 在售/可租 '+x.val+' 套 ｜ '+jesc(x.rent||'')+(lines?(' ｜ 地铁 '+jesc(lines)):'')+'</div><div class="mapactions"><button type="button" class="mapcmt-btn map-expand" data-key="'+key+'">展开完整信息</button><a class="maproute" href="'+rurl+'" target="_blank" rel="noopener">高德路线</a></div><div class="mapfull" style="display:none"></div></div></div>';
+    var addrUrl=amapSearchUrl(x.name,x.addr);
+    h+='<div class="mapitem"><span class="mapidx">'+(i+1)+'</span><div style="flex:1;min-width:0"><div class="mapname">'+jesc(x.name)+'<span class="maptag '+cls+'">'+x.src+'</span></div><div class="mapmeta"><a href="'+addrUrl+'" target="_blank" rel="noopener" style="color:#2563eb;text-decoration:none">'+jesc(x.addr)+'</a> ｜ 距离 '+d+' ｜ 在售/可租 '+x.val+' 套 ｜ '+jesc(x.rent||'')+(lines?(' ｜ 地铁 '+jesc(lines)):'')+'</div><div class="mapactions"><button type="button" class="mapcmt-btn map-expand" data-key="'+key+'">展开完整信息</button><a class="maproute" href="'+rurl+'" target="_blank" rel="noopener">高德路线</a></div><div class="mapfull" style="display:none"></div></div></div>';
   }});
   el.innerHTML=h;
 }}
