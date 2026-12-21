@@ -59,6 +59,55 @@ def diff(prev, cur, valkey):
     return new, gone, inc, dec, renamed
 
 
+def build_history(snaps, cur):
+    """合并所有日快照与当前数据，保留曾经存在过的项目及其最后信息。"""
+    out = {}
+    for src in ("ssb", "pd"):
+        recs = {}
+        order = []
+        def take(items, date, is_current=False):
+            for x in items or []:
+                k = str(x.get("id"))
+                if not k:
+                    continue
+                nm = x.get("name") or ""
+                date = date or str(x.get("generated_at") or "")[:10]
+                if k not in recs:
+                    recs[k] = {"last": dict(x), "names": [], "first_seen": date,
+                               "last_seen": date, "current": False}
+                    order.append(k)
+                r = recs[k]
+                r["last"] = dict(x)
+                r["last_seen"] = date or r["last_seen"]
+                if nm and nm not in r["names"]:
+                    r["names"].append(nm)
+                if is_current:
+                    r["current"] = True
+        for snap in sorted(snaps or [], key=lambda a: str(a.get("date") or "")):
+            take(snap.get(src), snap.get("date"))
+        if cur:
+            take(cur.get(src), cur.get("date"), True)
+        items = []
+        for k in order:
+            r = recs[k]
+            x = dict(r["last"])
+            last_name = x.get("name") or ""
+            old_names = [n for n in r["names"] if n and n != last_name]
+            if not r.get("current"):
+                status = "gone"
+            elif old_names:
+                status = "renamed"
+            else:
+                status = "active"
+            x["hist_status"] = status
+            x["hist_old_names"] = old_names
+            x["hist_first_seen"] = r["first_seen"]
+            x["hist_last_seen"] = r["last_seen"]
+            items.append(x)
+        out[src] = items
+    return out
+
+
 def district_stats(cur, changes):
     new, gone, inc, dec, _ = changes
     st = defaultdict(lambda: {"proj": 0, "online": 0, "new": 0, "gone": 0, "d": 0})
@@ -112,12 +161,16 @@ def _fmt_card(cur, prv):
 def render_html(latest, prev, snaps, base_options=None, selected_base=None,
                 cur_label="当前", base_label="上一份快照", auto_refresh=0,
                 user_name="", can_map=False, logged_in=False, favorites=None,
-                is_admin=False, admin_url=""):
+                is_admin=False, admin_url="", history=None):
+    if history is None:
+        history = build_history(snaps, latest)
+    hist_ssb = history.get("ssb") or list(latest.get("ssb") or [])
+    hist_pd = history.get("pd") or list(latest.get("pd") or [])
     try:
         _metro = json.load(open(os.path.join(DATA_DIR, "ssb_metro.json"))).get("projects") or {}
     except Exception:
         _metro = {}
-    for _x in latest.get("ssb") or []:
+    for _x in list(latest.get("ssb") or []) + hist_ssb:
         _rec = _metro.get(str(_x.get("id")))
         if _rec:
             _x["metro_known"] = bool(_rec.get("known"))
@@ -145,6 +198,8 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
     tot_ssb_online = sum(x["online"] for x in latest["ssb"])
     tot_pd = len(latest["pd"])
     tot_pd_kzts = sum(x["kzts"] for x in latest["pd"])
+    list_ssb_n = len(hist_ssb)
+    list_pd_n = len(hist_pd)
     has_prev = prev is not None and ("ssb" in prev)
     p_ssb = len(prev.get("ssb", [])) if has_prev else None
     p_ssb_online = sum(x["online"] for x in prev.get("ssb", [])) if has_prev else None
@@ -177,8 +232,15 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
     pd_table = "\n".join(pd_rows)
 
     def detail(source, ch):
+        src = "ssb" if source == "随申办" else "pd"
         new, gone, inc, dec, renamed = ch
         h = []
+
+        def link(x, text=None):
+            hid = f"house-{src}-{esc(str(x.get('id')))}"
+            key = f"{src}:{esc(str(x.get('id')))}"
+            label = text if text is not None else esc(x.get("name") or "")
+            return f'<a class="chg-link" href="#{hid}" data-key="{key}" onclick="return jumpToHouse(event,this)">{label}</a>'
 
         def grp(title, lis):
             if not lis:
@@ -186,24 +248,24 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
             return f'<div class="grp"><h4>{title}</h4><ul>' + "".join(lis) + "</ul></div>"
 
         h.append(grp(f"🆕 新增（{len(new)}）", [
-            f'<li data-d="{esc(x["district"])}"><b>{esc(x["name"])}</b>（{esc(x["district"])}）　{esc(x.get("addr"))}　电话 {esc(x.get("tel"))}</li>'
+            f'<li data-d="{esc(x["district"])}"><b>{link(x)}</b>（{esc(x["district"])}）　{esc(x.get("addr"))}　电话 {esc(x.get("tel"))}</li>'
             for x in new]))
         h.append(grp(f"❌ 下架（{len(gone)}）", [
-            f'<li data-d="{esc(x["district"])}">{esc(x["name"])}（{esc(x["district"])}）</li>'
+            f'<li data-d="{esc(x["district"])}">{link(x)}（{esc(x["district"])}）</li>'
             for x in gone]))
         h.append(grp(f"➕ 增加（{len(inc)}）", [
-            f'<li data-d="{esc(x["district"])}">{esc(x["name"])}（{esc(x["district"])}）：{pv} → <b>{cv}</b></li>'
+            f'<li data-d="{esc(x["district"])}">{link(x)}（{esc(x["district"])}）：{pv} → <b>{cv}</b></li>'
             for x, pv, cv in inc]))
         h.append(grp(f"➖ 减少（{len(dec)}）", [
-            f'<li data-d="{esc(x["district"])}">{esc(x["name"])}（{esc(x["district"])}）：{pv} → <b>{cv}</b></li>'
+            f'<li data-d="{esc(x["district"])}">{link(x)}（{esc(x["district"])}）：{pv} → <b>{cv}</b></li>'
             for x, pv, cv in dec]))
         h.append(grp(f"✏️ 改名（{len(renamed)}）", [
-            f'<li data-d="{esc(x["district"])}">{esc(old)} → <b>{esc(x["name"])}</b>（{esc(x["district"])}）</li>'
+            f'<li data-d="{esc(x["district"])}">{esc(old)} → <b>{link(x)}</b>（{esc(x["district"])}）</li>'
             for x, old in renamed]))
         body = "".join(h) if "".join(h) else "<p>无变动</p>"
         return f"<h3>{source}</h3>{body}"
 
-    def all_projects(latest):
+    def all_projects(ssb, pd):
         detail_allowed = bool(can_map)
         gate = ('<div class="pddetail"><div class="login-gate">'
                 '<div class="lg-ico">🔒</div>'
@@ -211,7 +273,23 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
                 '<div class="lg-sub">为防止爬虫批量抓取房源信息，详细数据、图片和评论仅对已登录用户开放。</div>'
                 '<div class="lg-actions"><a class="btn" href="/login">登录</a> <a class="btn ghost" href="/register">注册</a></div>'
                 '</div></div>')
-        ssb = latest["ssb"]
+
+        def hist_parts(x):
+            old = x.get("hist_old_names") or []
+            st = x.get("hist_status") or "active"
+            last = x.get("hist_last_seen") or ""
+            hb, he, cells = "", "", ""
+            if st == "gone":
+                hb += '<span class="badge s-gone" title="当前最新数据中已不存在（下架或删除）">已下架/删除</span>'
+            if old:
+                hb += '<span class="badge s-ren" title="曾用名：' + esc("、".join(old)) + '">已改名</span>'
+                he += f'<span class="pdold">原：{esc("、".join(old))}</span>'
+                cells += f'<div class="pdcell"><b>曾用名</b>{esc("、".join(old))}</div>'
+            if st == "gone":
+                he += f'<span class="pdold">最后快照：{esc(last)}</span>'
+                cells += f'<div class="pdcell"><b>状态</b>已下架/删除（最后快照 {esc(last)}）</div>'
+            return hb, he, cells
+
         tag_opts = "".join(f'<label><input type="checkbox" class="sb_t" value="{esc(t)}"> {esc(t)}</label>'
                            for t in ["保障性租赁住房", "新青年就业安居"])
         h_opts = "".join(f'<label><input type="checkbox" class="sb_h" value="{esc(d)}"> {esc(d)}</label>'
@@ -247,7 +325,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
             return str(v).split(" ")[0] if v else ""
 
         sitems = []
-        for x in sorted(ssb, key=lambda a: -(a["online"] or 0)):
+        for x in sorted(ssb, key=lambda a: (1 if a.get("hist_status") == "gone" else 0, -(a["online"] or 0))):
             lo, hi = x.get("rent_low"), x.get("rent_high")
             nums = [float(n) for n in (lo, hi) if isinstance(n, (int, float))]
             pmin = min(nums) if nums else 0
@@ -283,10 +361,13 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
             else:
                 metro_txt = "—"
             metro_attr = "、".join(_mlines)
+            hb, he, hcells = hist_parts(x)
+            gone = (x.get("hist_status") == "gone")
+            mlabel = "最后在线" if gone else "在线"
             head = (
-                f'<li class="pditem" data-key="ssb:{esc(str(x.get("id")))}" data-name="{esc(x["name"])}" data-pmin="{pmin}" data-pmax="{pmax}" data-tags="{esc(tags_attr)}" data-door="{esc(door_key)}" data-d="{esc(district)}" data-metro="{esc(metro_attr)}">'
-                f'<div class="pdhead"><span class="pdname">{esc(x["name"])}{badges}'
-                f'<span class="pdkz">在线 {x["online"]} 套</span></span>'
+                f'<li class="pditem" id="house-ssb-{esc(str(x.get("id")))}" data-key="ssb:{esc(str(x.get("id")))}" data-name="{esc(x["name"])}" data-pmin="{pmin}" data-pmax="{pmax}" data-tags="{esc(tags_attr)}" data-door="{esc(door_key)}" data-d="{esc(district)}" data-metro="{esc(metro_attr)}">'
+                f'<div class="pdhead"><span class="pdname">{esc(x["name"])}{badges}{hb}{he}'
+                f'<span class="pdkz">{mlabel} {x["online"]} 套</span></span>'
                 f'<span class="pdheadright"><span class="pdright">{esc(x.get("addr"))}　·　{esc(x.get("tel"))}</span>'
                 f'<button type="button" class="cmp-add" onclick="addCompare(event,this)">加入比较</button></span></div>')
             if detail_allowed:
@@ -298,12 +379,12 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
                     f'<div class="pdcell"><b>受理</b>{esc(accept)}</div>'
                     f'<div class="pdcell"><b>介绍</b>{esc(x.get("intro")) or "—"}</div>'
                     f'<div class="pdcell"><b>地铁</b>{esc(metro_txt)}</div>'
+                    f'{hcells}'
                     f'</div><div class="dts" data-pid="{esc(str(x.get("id")))}"><div class="dt-head">户型与图片</div><div class="dt-body"><button type="button" class="dt-load">加载户型信息</button></div></div><div class="cmts" data-key="ssb:{esc(str(x.get("id")))}"></div></div>')
             else:
                 det = gate
             sitems.append(head + det + '</li>')
         ssb_items = "".join(sitems)
-        pd = latest["pd"]
         metros = sorted({m.split("/")[0].strip() for x in pd for m in (x.get("metro") or []) if m})
         statuses = sorted({x.get("status") for x in pd if x.get("status")})
         metro_opts = "".join(f'<option value="{esc(m)}">{esc(m)}</option>' for m in metros)
@@ -331,7 +412,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
             '<button type="button" class="btn-reset" onclick="resetPd()">清空筛选</button>'
         )
         pitems = []
-        for x in sorted(pd, key=lambda a: -(a["kzts"] or 0)):
+        for x in sorted(pd, key=lambda a: (1 if a.get("hist_status") == "gone" else 0, -(a["kzts"] or 0))):
             price = x.get("price") or ""
             nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", price)]
             pmin = min(nums) if nums else 0
@@ -376,10 +457,13 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
                         hx += f'<div class="dtcard"><div class="dtthumb"><img class="pdimg" loading="lazy" onerror="this.parentNode.parentNode.style.display=\'none\'" src="/api/pdphoto?path={quote(_p, safe="")}"></div></div>'
                     hx += '</div></div>'
                 hx += '</div>'
+            hb, he, hcells = hist_parts(x)
+            gone = (x.get("hist_status") == "gone")
+            mlabel = "最后可租" if gone else "可租"
             head = (
-                f'<li class="pditem" data-key="pd:{esc(str(x.get("id")))}" data-name="{esc(x["name"])}" data-pmin="{pmin}" data-pmax="{pmax}" data-metro="{esc(metro_key)}" data-status="{esc(status)}" data-fy="{esc(fyc)}">'
-                f'<div class="pdhead"><span class="pdname">{esc(x["name"])}{badge}'
-                f'<span class="pdkz">可租 {x["kzts"]} 套</span></span>'
+                f'<li class="pditem" id="house-pd-{esc(str(x.get("id")))}" data-key="pd:{esc(str(x.get("id")))}" data-name="{esc(x["name"])}" data-pmin="{pmin}" data-pmax="{pmax}" data-metro="{esc(metro_key)}" data-status="{esc(status)}" data-fy="{esc(fyc)}">'
+                f'<div class="pdhead"><span class="pdname">{esc(x["name"])}{badge}{hb}{he}'
+                f'<span class="pdkz">{mlabel} {x["kzts"]} 套</span></span>'
                 f'<span class="pdheadright"><span class="pdright">{esc(x.get("addr"))}　·　{esc(x.get("tel"))}</span>'
                 f'<button type="button" class="cmp-add" onclick="addCompare(event,this)">加入比较</button></span></div>')
             if detail_allowed:
@@ -391,6 +475,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
                     f'<div class="pdcell"><b>供应</b>{esc(x.get("supply_date")) or "—"}</div>'
                     f'<div class="pdcell"><b>发布</b>{esc(x.get("release_time")) or "—"}</div>'
                     f'<div class="pdcell"><b>户型</b>{esc(fylx) or "—"}</div>'
+                    f'{hcells}'
                     f'</div>{hx}<div class="cmts" data-key="pd:{esc(str(x.get("id")))}"></div></div>')
             else:
                 det = gate
@@ -398,7 +483,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
         pd_items = "".join(pitems)
         return ssb_filter, ssb_items, pd_filter, pd_items
 
-    ssb_filter, ssb_items, pd_filter, pd_items = all_projects(latest)
+    ssb_filter, ssb_items, pd_filter, pd_items = all_projects(hist_ssb, hist_pd)
 
     sorted_snaps = sorted(snaps, key=lambda s: str(s.get("date") or ""))
     trend_data = [{"d": s["date"], "ssb": len(s["ssb"]),
@@ -421,6 +506,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
         sent = f'当前数据（{esc(cur_label)}） 与 〔{esc(base_label)}〕 相比'
 
     meta = f'<meta http-equiv="refresh" content="{auto_refresh}">' if auto_refresh else ""
+    refresh_txt = (f"页面每 {max(1, int(auto_refresh) // 60)} 分钟自动刷新" if auto_refresh else "页面不自动刷新")
 
     _st = latest.get("stale") or {}
     _names = [n for n, k in (("随申办", "ssb"), ("明珠在线", "pd"), ("供应预告", "notice")) if _st.get(k)]
@@ -530,6 +616,12 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
  .note-top{{color:#999;font-size:12px;margin:2px 0 10px;line-height:1.6}}
  .pdlist{{list-style:none;padding:0;margin:6px 0}}
  .pditem{{border-bottom:1px solid #eee}}
+ .pditem.flash{{background:#fff7e0;box-shadow:inset 0 0 0 2px #facc15;transition:background .3s}}
+ .chg-link{{color:#2563eb;text-decoration:none;font-weight:600}}
+ .chg-link:hover{{text-decoration:underline}}
+ .badge.s-gone{{background:#dc2626}}
+ .badge.s-ren{{background:#d97706}}
+ .pdold{{font-size:12px;color:#64748b;margin-left:6px;font-weight:400}}
  .pdhead{{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 10px;padding:10px 4px;cursor:pointer;font-size:14px;align-items:baseline}}
  .pdhead:hover{{background:#fafafa}}
  .pdname{{font-weight:600}}
@@ -739,7 +831,7 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
 </div></div>
 <div class="wrap">
 <h1 id="sec-top">上海房源变化报表</h1>
-<div class="sub">{selector if opts else ''}<div>{sent}　｜　数据每小时更新，页面定时自动刷新</div></div>
+<div class="sub">{selector if opts else ''}<div>{sent}　｜　数据每小时更新，{refresh_txt}</div></div>
 {stale_banner}
 <div class="cards">
  <div class="card"><div class="n">{c_ssb}</div><div class="l">随申办 项目数</div></div>
@@ -755,12 +847,12 @@ def render_html(latest, prev, snaps, base_options=None, selected_base=None,
 <h2 id="sec-all">房源明细</h2>
 <div class="box">
 <div class="allbox">
-<div class="listhead"><h3>随申办</h3><div class="hright"><div class="searchbox"><input id="sb_q" class="q" placeholder="搜索项目名"><button type="button" class="qclear" id="sb_clr">×</button><div id="sb_sug" class="sug"></div></div><button type="button" class="tbtn" id="sb_toggle" onclick="toggleList('sbwrap',this)">查看全部 {tot_ssb} 个 ▾</button></div></div>
+<div class="listhead"><h3>随申办</h3><div class="hright"><div class="searchbox"><input id="sb_q" class="q" placeholder="搜索项目名"><button type="button" class="qclear" id="sb_clr">×</button><div id="sb_sug" class="sug"></div></div><button type="button" class="tbtn" id="sb_toggle" onclick="toggleList('sbwrap',this)">查看全部 {list_ssb_n} 个 ▾</button></div></div>
 <div class="filters">{ssb_filter}</div>
 <div class="listwrap" id="sbwrap"><ul class="pdlist" id="sblist">{ssb_items}</ul></div>
 </div>
 <div class="allbox">
-<div class="listhead"><h3>明珠在线</h3><div class="hright"><div class="searchbox"><input id="pd_q" class="q" placeholder="搜索项目名"><button type="button" class="qclear" id="pd_clr">×</button><div id="pd_sug" class="sug"></div></div><button type="button" class="tbtn" id="pd_toggle" onclick="toggleList('pdwrap',this)">查看全部 {tot_pd} 个 ▾</button></div></div>
+<div class="listhead"><h3>明珠在线</h3><div class="hright"><div class="searchbox"><input id="pd_q" class="q" placeholder="搜索项目名"><button type="button" class="qclear" id="pd_clr">×</button><div id="pd_sug" class="sug"></div></div><button type="button" class="tbtn" id="pd_toggle" onclick="toggleList('pdwrap',this)">查看全部 {list_pd_n} 个 ▾</button></div></div>
 <div class="note note-top">* 可租套数按接口字段（kzts）提取，仅供参考，不保证当前有房。</div>
 <div class="filters">{pd_filter}</div>
 <div class="listwrap" id="pdwrap"><ul class="pdlist" id="pdlist">{pd_items}</ul></div>
@@ -849,6 +941,25 @@ function applyPreview(src){{
     else if(matches.length>5) btn.textContent='查看全部 '+matches.length+' 个 ▾';
     else btn.textContent='共 '+matches.length+' 个';
   }}
+}}
+function focusHouseKey(key){{
+  if(!key) return;
+  var src=(key.indexOf('ssb:')===0)?'sb':'pd';
+  if(src==='sb'){{ resetSb(); LISTSTATE.sb.expanded=true; filterSb(); }}
+  else {{ resetPd(); LISTSTATE.pd.expanded=true; filterPd(); }}
+  var li=document.querySelector('.pditem[data-key="'+key+'"]');
+  if(!li) return;
+  li.classList.add('open');
+  var c=li.querySelector('.cmts'); if(c) loadComments(c);
+  var d=li.querySelector('.dts'); if(d) loadDoortypes(li);
+  setTimeout(function(){{ li.scrollIntoView({{behavior:'smooth',block:'center'}}); }}, 80);
+  li.classList.add('flash');
+  setTimeout(function(){{ li.classList.remove('flash'); }}, 2400);
+}}
+function jumpToHouse(ev, el){{
+  if(ev && ev.preventDefault) ev.preventDefault();
+  focusHouseKey(el.getAttribute('data-key')||'');
+  return false;
 }}
 function filterSb(){{
   var mn=parseFloat((document.getElementById('sb_fmin')||{{}}).value); if(isNaN(mn)) mn=0;
@@ -1486,27 +1597,12 @@ window.addEventListener('load', function(){{
 (function(){{
   var m=(location.search.match(/[?&]ex=([^&]*)/));
   if(!m) return;
-  var pid=decodeURIComponent(m[1]);
-  var wrap=document.getElementById('sbwrap');
-  if(wrap){{ wrap.style.display='block'; var btn=document.querySelector('.listhead .tbtn'); if(btn) btn.textContent='收起列表 ▴'; }}
-  var li=document.querySelector('.pditem[data-key="ssb:'+pid+'"]');
-  if(!li) return;
-  li.classList.add('open');
-  var c=li.querySelector('.cmts'); if(c) loadComments(c);
-  loadDoortypes(li);
-  setTimeout(function(){{ li.scrollIntoView({{block:'start'}}); }}, 400);
+  setTimeout(function(){{ focusHouseKey('ssb:'+decodeURIComponent(m[1])); }}, 200);
 }})();
 (function(){{
   var m=(location.search.match(/[?&]pdex=([^&]*)/));
   if(!m) return;
-  var pid=decodeURIComponent(m[1]);
-  var wrap=document.getElementById('pdwrap');
-  if(wrap){{ wrap.style.display='block'; var btns=document.querySelectorAll('.listhead .tbtn'); if(btns[1]) btns[1].textContent='收起列表 ▴'; }}
-  var li=document.querySelector('.pditem[data-key="pd:'+pid+'"]');
-  if(!li) return;
-  li.classList.add('open');
-  var c=li.querySelector('.cmts'); if(c) loadComments(c);
-  setTimeout(function(){{ li.scrollIntoView({{block:'start'}}); }}, 400);
+  setTimeout(function(){{ focusHouseKey('pd:'+decodeURIComponent(m[1])); }}, 200);
 }})();
 </script>
 </body></html>"""
