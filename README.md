@@ -1,365 +1,391 @@
-# 随申办 + 明珠在线 房源监控通知机器人
+# 上海保租房 + 人才公寓监控与报表
 
-自动监视上海两个官方平台的房源，一旦有符合关注条件的新房源或数量变化，通过**企业微信 / 普通微信**推送通知；并提供**在线报表**与**管理后台**。
+监控上海两个官方房源平台，跟踪项目新增、下架、改名、在线/可租套数变化和供应预告，并通过企业微信 / Server酱推送提醒；同时提供公开在线报表、智能找房、房源明细、月度报告和管理后台。
 
-| 数据源 | 说明 | 拉取范围 |
+- 公开报表：https://lease.tfworks.cn/
+- 月度报告：https://lease.tfworks.cn/monthly
+- 运行环境：阿里云服务器 `/opt/ssb-monitor`，systemd 常驻，Nginx 443 反向代理
+- 代码仓库：`TJiangF/Notify_Bot`，线上以 `main` 分支为准
+
+---
+
+## 一、整体框图
+
+```mermaid
+flowchart TD
+  subgraph SRC["外部数据源"]
+    SSB["随申办<br/>getProjectList / getNotice / getProjectList_qnaj"]
+    PD["明珠在线<br/>getProjectAndHouse.html"]
+    AMAP["高德地图<br/>地理编码 / 路线 / POI"]
+  end
+
+  subgraph MON["ssb-monitor.service"]
+    SCH["调度器<br/>08:00–21:00 每5分钟抓取<br/>21:00–08:00 每10分钟只保活"]
+    FETCH["抓取与鉴权<br/>SSB Cookie + PD remember-me"]
+    DIFF["状态对比 / 变动推送<br/>ssb_state.json"]
+    REPORT["报表写入<br/>白天每30分钟: current.json<br/>12:00: 当日快照 YYYY-MM-DD.json"]
+  end
+
+  subgraph DATA["数据层 /opt/ssb-monitor/data"]
+    STATE[("ssb_state.json")]
+    CUR[("current.json")]
+    SNAP[("YYYY-MM-DD.json")]
+    CACHE[("地铁 / 坐标 / 户型 / 图片缓存")]
+    USER[("users.json / comments.json / visits / usage")]
+    MONTH[("monthly.html / monthly_pages / monthly_map.png")]
+  end
+
+  WEB["ssb-web<br/>FastAPI + report.py + 登录/管理/API"]
+  NGINX["Nginx 443<br/>lease.tfworks.cn"]
+  BROWSER["浏览器 / 微信用户"]
+  PUSH["企业微信群机器人 / Server酱"]
+
+  SSB -->|Cookie| FETCH
+  PD -->|自动登录| FETCH
+  AMAP --> CACHE
+
+  SCH --> FETCH
+  FETCH --> DIFF
+  DIFF --> STATE
+  DIFF --> PUSH
+  SCH --> REPORT
+  REPORT --> CUR
+  REPORT --> SNAP
+  FETCH --> STATE
+
+  CUR --> WEB
+  SNAP --> WEB
+  CACHE --> WEB
+  USER --> WEB
+  MONTH --> WEB
+  WEB --> NGINX
+  NGINX --> BROWSER
+```
+
+一句话理解：
+
+1. `ssb-monitor` 按排期抓取两个数据源，始终做状态对比和必要的推送；**白天每 30 分钟写一次公开报表，夜间只保活不写报表**。
+2. 每次成功写入 `current.json` 时，页面展示最新数据；12:00 抓取成功时额外保存当天日快照。
+3. `ssb-web` 读取 `current.json`、所有日快照和缓存，生成公开报表、历史房源明细、智能找房和月度页面。
+4. 用户通过 Nginx 访问；未登录只能看概要，房源详情、图片、评论等需要登录。
+
+---
+
+## 二、核心功能
+
+| 功能 | 最新实现 |
+|---|---|
+| 数据源 | 随申办（全市）+ 明珠在线（浦东） |
+| 抓取/保活 | 白天 08:00–21:00 每 5 分钟；夜间 21:00–08:00 每 10 分钟 |
+| 夜间策略 | 只抓取保活和状态对比，**不更新公开报表** |
+| 公开报表写入 | 白天每 30 分钟一次（`:00` / `:30`，08:00–20:30） |
+| 日快照 | 每天 12:00，且随申办抓取成功时写入 `data/YYYY-MM-DD.json` |
+| 公开主页刷新 | 每 30 分钟自动刷新（`SSB_REFRESH_SEC=1800`） |
+| 报表失败降级 | 抓取失败沿用上一次有效数据，并标记 `stale`，页面显示提示 |
+| 智能找房 | 高德地图、地址搜索、按来源/地铁筛选、附近房源、路线跳转 |
+| 房源明细 | 随申办/明珠在线默认各显示 5 条，可展开全部，支持搜索与筛选 |
+| 历史房源 | 合并所有日快照和当前数据；已下架/删除项目保留最后信息和标签 |
+| 改名/下架标签 | `已改名`（显示原名称）、`已下架/删除`（显示最后快照日期） |
+| 变动明细 | 新增、下架、增加、减少、改名；房源名可点击跳转并展开房源明细 |
+| 地址 | 所有房源地址可点击，跳转高德地图搜索 |
+| 月度报告 | `/monthly` 页面、静态地图 `/monthly/map.png`、A4 7 页 `/monthly/a4/...` |
+| 推送 | 企业微信群机器人 + 可选 Server酱；夜间静默时段 00:00–08:00 |
+| 用户系统 | 注册、登录、忘记密码重置、收藏/对比、个人推送配置 |
+| 管理后台 | 隐藏路径 + 管理员密码；访问统计、接口用量、查询策略、用户分页管理（10/页） |
+| 地铁信息 | 2.5km 半径缓存；`ssb-metro.timer` 项目集合变化时增量补查 |
+
+---
+
+## 三、调度与报表生成策略
+
+### 1. 抓取排期（北京时间）
+
+| 时段 | 抓取间隔 | 说明 |
 |---|---|---|
-| **随申办 一网通办** | `zwdt.sh.gov.cn` 保障性租赁住房 | **全市**（告警只看关键字命中的项目） |
-| **明珠在线** | `pdrcgy.pudong.gov.cn`（浦东人才公寓/安居平台） | 全部（天然浦东） |
+| 08:00–21:00 | 5 分钟 | 全量抓取；同一轮数据用于报表、变动检测和推送 |
+| 21:00–次日 08:00 | 10 分钟 | **只保活/状态对比**，不写公开报表 |
 
-- 运行方式：**阿里云服务器**（systemd 常驻）+ 从 GitHub 只读拉取代码
-- 推送渠道：**企业微信群机器人** +（可选）**Server酱**（推到普通微信）
-- 报表：**http://47.100.182.210:7070/**（每个整点更新）
-- 管理后台：**http://47.100.182.210:7070/manage-9f35567b**（隐藏路径 + 密码）
+配置在 `/opt/ssb-monitor/config.json`：
+
+```json
+{
+  "day_start": 8,
+  "day_end": 21,
+  "day_step": 5,
+  "night_step": 10,
+  "report_step": 30
+}
+```
+
+### 2. 公开报表写入
+
+- 仅在白天且 `分钟 % 30 == 0` 时触发报表写入，即 08:00、08:30、……、20:30。
+- 写入文件：`data/current.json`。
+- 夜间不更新 `current.json`，但保活抓取仍会执行。
+- 如果某一轮随申办失败，已到报表时间时仍会写 `current.json`，其中随申办沿用上一次有效数据，并设置 `stale.ssb=true`。
+- 页面读取 `current.json` 时自行显示失效提示。
+
+### 3. 日快照
+
+- `data/YYYY-MM-DD.json` 只在每天 **12:00** 这一轮报表写入，且随申办抓取成功时生成。
+- 日快照用于：
+  - 选择“当前 vs 基线”的对比；
+  - 月度报告；
+  - 合并历史房源（下架项目保留）；
+  - 页面默认基线和趋势。
+- 如果 12:00 随申办失效，则当天不会自动生成日快照；可恢复后手动补一份，否则之后历史中会缺失该日快照。
+
+### 4. 公开页面刷新
+
+- 页面 `<meta http-equiv="refresh" content="1800">`，每 30 分钟自动刷新。
+- 页面加载的是 `current.json` 和所有 `20*.json` 日快照，不会因为刷新额外调用随申办接口。
+- 默认对比基线是“昨天”的日快照；如果昨天缺失，则使用当前日期之前最近的一份快照。
 
 ---
 
-## 一、功能说明
+## 四、数据源与鉴权
 
-| 功能 | 说明 |
+### 1. 随申办（SSB）
+
+- 主接口：`POST https://zwdt.sh.gov.cn/smzy/shspacelife/bzf/getProjectList`
+- 供应预告：`POST https://zwdt.sh.gov.cn/smzy/shspacelife/bzf/getNotice`
+- 青年安居：`POST https://zwdt.sh.gov.cn/smzy/shspacelife/bzf/getProjectList_qnaj`
+- 鉴权：请求头 Cookie 必须包含 `SESSION=...` 和 `shspace_auth_token=...`
+- 关键字段：`projectId`、`projectName`、`onlineFlatNum`、`rentLow/rentHigh`、`address`、`districtName`、`metro` 等。
+
+**随申办无法自动登录**，Cookie 需要从微信随申办小程序抓取后写入服务器：
+
+1. Mac 启动 mitmproxy（当前有本地代理 `127.0.0.1:7897` 时）：
+
+   ```bash
+   mitmproxy -m upstream:http://127.0.0.1:7897 -p 8080
+   ```
+
+2. Mac 系统代理 HTTP/HTTPS 设为 `127.0.0.1:8080`。
+3. 微信打开「随申办」小程序 → 保租房页面 → 下拉刷新。
+4. mitmproxy 按 `f` 过滤 `~u bzf`，找到 `getProjectList` 请求。
+5. 选中请求 → `Enter` → `w` 保存 flow，例如 `/Users/tf/ssb.flow`。
+6. 转文本并提取 Cookie：
+
+   ```bash
+   python3 /Users/tf/.ssb-dev/dump_flow.py /Users/tf/ssb.flow
+   grep -i '^Cookie:' /Users/tf/ssb.flow.txt
+   ```
+
+7. 复制整段 Cookie，保存为 `/tmp/ssb_cookie.txt`，上传到服务器并更新 `/opt/ssb-monitor/env.sysd` 中的 `SSB_COOKIE=`，然后：
+
+   ```bash
+   systemctl restart ssb-monitor
+   ```
+
+当前线上只使用 **一个随申办账号**：`SSB_COOKIE2=` 为空。代码仍保留双账号自动切换能力，有备用账号时可以再填 `SSB_COOKIE2`。
+
+### 2. 明珠在线（PD）
+
+- 接口：`POST https://pdrcgy.pudong.gov.cn/api/rcaj/fwcx/getProjectAndHouse.html`
+- 需要登录和 `x-csrf-token`。
+- 自动登录流程：登录页取 CSRF → `/captcha.jpg` 验证码识别（ddddocr）→ RSA 加密密码 → `POST /login?z=1`（带 `remember-me=true`）。
+- 登录成功得到 `remember-me`，加密后保存在 `ssb_state.json`（密钥 `PD_ENC_KEY`）。
+- 会话失效时自动重新登录，一般无需人工处理；只有账号密码变更才需要更新 `PD_USER` / `PD_PASS`。
+
+### 3. 高德地图与地铁
+
+- 智能找房使用高德 JS API；地址搜索、附近房源和高德路线通过 `/api/geosuggest`、`/api/nearby` 等接口。
+- 地铁信息由 `ssb_metro_build.py` 生成，查询半径 **2.5km**，缓存在 `data/ssb_metro.json` 和 `data/metro_station_lines.json`。
+- `ssb-metro.timer` 每 10 分钟执行 `--on-change`，项目集合变化时增量处理；全量补线路可使用 `--fill-missing`。
+- 受高德每日/QPS 限额影响，尚未补查的项目地铁字段显示 `—`，不会误显示“附近没有地铁”。
+
+---
+
+## 五、公开报表页面
+
+页面结构（从上到下）：
+
+1. **概览**：随申办项目数、在线房源数、明珠项目数、可租套数、供应预告数量，以及相对基线变化。
+2. **智能找房**：高德地图；支持来源筛选（随申办/明珠在线）、地铁线路筛选、地址搜索、附近房源、全选、高德路线。未登录时地图锁定。
+3. **房源明细**：
+   - 随申办、明珠在线默认各显示 **5 条**，按钮可展开全部 / 收起至 5 条；
+   - 支持项目名搜索、租金区间、类型、户型、行政区、地铁、状态等筛选；
+   - 合并全部历史快照，保留所有出现过的项目；
+   - 已改名显示 `已改名` + 原名称；
+   - 已下架/删除显示 `已下架/删除` + 最后快照日期，套数显示“最后在线/最后可租”；
+   - 每条房源地址可点击，跳转高德地图搜索该房源；
+   - 详情（户型、图片、评论等）仅登录后展示。
+4. **变动明细**：当前 vs 基线的 新增 / 下架 / 增加 / 减少 / 改名；房源名可点击，自动清空筛选、展开全部并定位到房源明细中的该房源。
+5. **随申办·供应预告**：按源数据展示，不按日期过滤。
+6. **随申办·按行政区**、**明珠在线·按行政区**：项目数、在线/可租套数、新增、下架、变化。
+7. **逐日趋势**：最近 30 天随申办项目数/在线房源、明珠项目数/可租套数。
+
+### 历史房源合并规则
+
+`report.build_history(snaps, cur)` 每次请求时合并：
+
+- 所有日快照 `data/YYYY-MM-DD.json`；
+- 当前 `data/current.json`。
+
+同一 `id` 记录首次出现、最后出现、所有历史名称，最终输出：
+
+- 当前存在且无曾用名：正常；
+- 当前存在但有曾用名：`hist_status=renamed`，标签 `已改名`；
+- 当前不存在：`hist_status=gone`，保留最后一次快照记录，标签 `已下架/删除`，并显示最后快照日期。
+
+---
+
+## 六、用户系统与权限
+
+- **注册**：邮箱 + 密码，每个 IP 每天限注册 1 个账号；注册页有防爬提示。
+- **登录**：`/login`；已登录访问登录页会跳转到 `/account`。
+- **忘记密码**：`/forgot`；输入注册邮箱和新密码即可重置，无需邮箱验证码；同一 IP 每天最多尝试 5 次。
+- **登录后可见**：
+  - 房源详情；
+  - 户型图片、明珠户型图；
+  - 评论；
+  - 智能找房地图；
+  - 对比/收藏数据与个人推送设置。
+- **评论**：`/api/comments`、`/api/comment` 需登录；图片上传到 `data/uploads/`。
+- **对比/收藏**：`/api/favorites`、`/api/favorite`，按用户保存；`localStorage` 也保留本地对比清单。
+- **管理后台**：`SSB_ADMIN_PATH` 指定隐藏路径，密码为 `SSB_ADMIN_PASSWORD`；支持访问统计、近 7 天接口用量、查询策略、用户分页（每页 10 个）、用户推送/关键字设置。
+- **管理员配置**：写入 `/opt/ssb-monitor/config.json`，监控在下一轮抓取时读取。
+
+---
+
+## 七、月度报告与 A4 页面
+
+- `monthly_report.py`：生成月度页面 HTML 和静态地图 PNG。
+  - 页面地址：`/monthly`
+  - 静态地图：`/monthly/map.png`
+  - 地图使用烘焙好的标记点 PNG（蓝/橙/红标记），不再是前端叠加 HTML 点。
+- `monthly_pages.py`：生成 A4 竖版 7 页 HTML，随申办新增按行政区分组展示。
+  - 访问：`/monthly/a4/1.html` … `/monthly/a4/7.html`
+  - PNG：`/monthly/a4/1.png` … `/monthly/a4/7.png`
+  - 打包：`/monthly/a4/a4.zip`
+- 月度页面和 A4 页面不是自动报表调度的一部分，需要按需手动运行脚本生成并上传/同步产物。
+
+---
+
+## 八、目录与数据文件
+
+```text
+/opt/ssb-monitor/
+├── ssb_monitor.py          # 抓取、保活、状态对比、推送、报表写入
+├── web.py                  # FastAPI：首页、月度、登录、管理、API
+├── report.py               # 主报表 HTML、历史合并、筛选/地图/明细
+├── monthly_report.py       # 月度页面
+├── monthly_pages.py        # A4 月报 7 页
+├── users.py                # 用户账号、密码、收藏、推送、限流
+├── ssb_metro_build.py      # 地铁 2.5km 缓存构建
+├── house_coords_build.py   # 全量房源坐标缓存
+├── doortypes.py            # 户型图抓取
+├── geocode.py              # 地址/地铁地理编码
+├── config.py               # 配置默认值
+├── env.sysd                # systemd 实际环境变量（不提交仓库）
+├── env.sh                  # 手动执行用环境变量（不提交仓库）
+├── config.json             # 运行时策略与推送配置
+└── data/
+    ├── current.json        # 最新报表数据
+    ├── YYYY-MM-DD.json     # 每日快照（12:00）
+    ├── ssb_state.json      # 随申办/明珠状态、PD remember-me
+    ├── sb_account.json     # 随申办账号可用状态
+    ├── ssb_metro.json      # 地铁缓存
+    ├── metro_station_lines.json
+    ├── house_coords.json   # 智能找房坐标缓存
+    ├── pd_hxt.json         # 明珠户型图索引
+    ├── pdphoto/            # 明珠户型图片
+    ├── users.json          # 用户账号
+    ├── comments.json       # 评论
+    ├── uploads/            # 评论图片
+    ├── visits.json / usage.json / usage_pd.json
+    ├── monthly.html / monthly_map.png
+    └── monthly_pages/      # A4 HTML / PNG / zip
+```
+
+---
+
+## 九、部署与运维
+
+### 1. systemd 服务
+
+| 单元 | 作用 |
 |---|---|
-| 查询排期 | 每天 **71 次**：08:00–18:50 每 10 分钟 + 19:00 + 20:00/21:00/22:00/00:00 |
-| 随申办·变动告警 | **全市**中**名称含关键字**的项目：新增 / 房源增减 / 改名 时**立即**推送 |
-| 随申办·关键字 | 命中关键字用 ⭐ 标注 |
-| 随申办·供应预告 | 抓 `getNotice` 预告；新增预告立即推送，并列入心跳与报表 |
-| 明珠在线·变动告警 | 房源列表**新增 / 减少 / 改名**时立即推送（含名称/地址/电话/状态/可租套数） |
-| 心跳通知 | **08:00–20:00 每小时整点后一次；22:00 再一次** |
-| 夜间静默 | **北京时间 00:00–08:00 不推送**（00:00 那次只更新数据/报表，不推送） |
-| 报表更新 | **每个整点**用当次已拉到的数据生成（**不额外查询**） |
-| 忽略名单 | 名单内项目不参与告警 |
-| 异常通知 | 登录失效 / 抓取失败 / 限流 / 空数据 推送提醒一次，恢复后提示 |
-| 双渠道 | 企业微信 + 可选 Server酱 并存 |
-| 管理后台 | 访问统计（按 IP）、接口用量、查询排期与推送/关键字配置 |
-| 新青年就业安居 | 命中"青年安居"接口（`getProjectList_qnaj`）的房源加**浅绿标签**（与"保障性租赁住房"可并存；类型筛选为**多选**） |
-| 评论专区 | 每套房源展开后可**上传图片 + 文字**评论（公开，无需登录） |
-| 多账号容错 | 随申办支持**主账号 + 备用账号**，被限流/失效时自动切换 |
+| `ssb-monitor.service` | 常驻监控；按排期抓取、保活、推送、写报表 |
+| `ssb-web.service` | FastAPI Web 服务，监听 `127.0.0.1:8000`，由 Nginx 443 反代 |
+| `ssb-metro.timer` / `ssb-metro.service` | 每 10 分钟检查项目集合变化并补地铁缓存 |
+| `ssb-sync.timer` / `ssb-sync.service` | 定时从 GitHub `main` 拉取代码；有新提交时复制 `.py` 并重启服务 |
 
-### 当前关键字
-`森兰`、`中铁`、`桂竹`、`海上`、`西派`、`海华智`、`万安里`
+Nginx 只开放公网 `22/80/443/ICMP`，不新增公网应用端口；新应用通过 Nginx 443 反代。
 
-### 当前忽略名单（随申办）
-| 项目 ID | 名称 |
+### 2. 代码更新
+
+- 本地开发分支：`dev`
+- 线上分支：`main`
+- 更新流程：
+
+```bash
+git add <files>
+git commit -m "..."
+git push origin dev
+git push origin dev:main
+```
+
+服务器 `ssb-sync.timer` 拉取 `main` 后自动同步并重启；也可以手动执行：
+
+```bash
+/opt/ssb-monitor/sync.sh
+systemctl restart ssb-monitor ssb-web
+```
+
+### 3. 关键环境变量
+
+| 变量 | 说明 |
 |---|---|
-| 4594 | 森兰星遇公寓(新展城店) |
-| 3025 | 城家高级公寓（森兰洲海路地铁站店） |
-
-> 监控范围：随申办 **全市**、明珠在线 **全部**；随申办只对**名称含关键字**的项目做告警。
-
----
-
-## 一之补充、查询排期与报表
-
-**查询排期（每天 71 次，北京时间）**：08:00–18:50 每 10 分钟（66 次）+ 19:00 + 20:00、21:00、22:00、00:00。
-
-- 每次：拉 **随申办全市 + 预告** 和 **明珠在线**；监控告警 + 更新状态。
-- **整点时点**（08–19 的 12 个整点 + 20/21/22/00）用**当次数据**写报表（不额外请求）；**12:00** 顺带存当日基线快照。
-- 报表页每 **1 小时**自动刷新。
-- 随申办有**每日查询上限**（接口返回"每日上限 2000 次"）；脚本用 `usage.json` 记录每日请求数/记录数，管理后台可见。
-
-## 一之二、管理后台
-
-隐藏路径 **/manage-9f35567b**（密码在 Secret / env `SSB_ADMIN_PASSWORD`），提供：
-
-- **访问统计**：报表今日/累计访问、今日独立 IP 排行（按 IP）
-- **接口用量**：随申办 / 明珠在线 近 7 天的请求数与记录条数
-- **查询策略**：今日查询点位预览 + 可配置（每20分钟起止、额外整点、心跳小时、夜间静默、默认基线、监控区）
-- **推送 / 关键字**：企业微信、Server酱、关键字、忽略名单
-
-> 配置写入 `config.json`，监控在下一个点位生效。水位统计文件：`data/visits.json`、`data/usage.json`（随申办）、`data/usage_pd.json`（明珠）。
-
-## 一之三、评论专区 与 多账号容错
-
-### 评论专区
-- 每套房源**展开后**，底部有评论区：可**上传图片 + 文字**（公开，无需登录）。
-- 后端接口：`GET /api/comments?key=<源:id>` 读取、`POST /api/comment`（multipart：`key`/`text`/`images`）发布；图片存 `data/uploads/`，通过 `/uploads/<file>` 访问。
-- 评论数据存 `data/comments.json`，键为 `随申办:项目ID` / `明珠:项目ID`。
-
-### 多账号自动切换（随申办）
-- 环境变量：**`SSB_COOKIE`（主）**、**`SSB_COOKIE2`（备）**（可继续加 `SSB_COOKIE3...` 需改代码）。
-- 每次拉取**先试主账号**；若被**限流**（接口返回"查询次数已用完"）或**登录失效**，**自动切到备用账号**；都失败才告警。
-- 切换是按账号额度独立的——主账号被限当天，备用依旧可用。
-
-### 新青年就业安居标签
-- 额外接口：`POST .../getProjectList_qnaj`（青年安居推荐名单，字段与主接口**完全一致**，是其子集）。
-- 命中的房源在报表中加**浅绿色**"新青年就业安居"标签，与"保障性租赁住房"**并存显示**；"类型"筛选为**多选**。
-
----
-
-## 二、整体流程
-
-```
-阿里云服务器 · ssb-monitor（systemd 常驻，按排期点位触发）
-        │
-        ▼
-ssb_monitor.py  ← 每次同时查两个源
-   ├── 随申办：带 Cookie 调 getProjectList（全市）+ getNotice（预告）
-   └── 明珠在线：带 remember-me 调 getProjectAndHouse
-        │
-        ▼
-   与上次状态对比（ssb_state.json）→ 命中关键字的随申办项目 / 明珠列表变化
-        │                              （整点：顺带把数据写成报表 current.json）
-   ┌────┴─────────┐
-有变动/关键字新增   无变动
-   │                │
-立即推送变动      到整点发心跳
-   └───────┬────────┘
-           ▼
-   企业微信群 / Server酱（普通微信）
-```
-
----
-
-## 三、数据源一：随申办（zwdt.sh.gov.cn）
-
-- **接口**：`POST https://zwdt.sh.gov.cn/smzy/shspacelife/bzf/getProjectList`
-- **鉴权**：必须带登录 `Cookie`（含 `SESSION`、`shspace_auth_token`），不带会跳登录页
-- **请求体**：`application/x-www-form-urlencoded`
-  ```
-  params={"pageNo":1,"pageSize":500,"param":{"districtId":"","doorType":"","rentHigh":"","rentLow":"","searchWord":"","street":[],"supplyWay":"","ringRdId":"","orderBy":"","isAsc":true}}
-  ```
-- **响应**：**两层 JSON**
-  ```
-  body → json.data（字符串）→ 再 json.loads → data.data.results [ ... ]
-  ```
-- **分页**：`pageSize=500`；全市约 864 条 → **2 页**
-- **区 ID**：全市用 `districtId=""`；浦东=`14`
-
-关键字段：`projectId`、`projectName`、`onlineFlatNum`（在线/可租房源数）、`totalFlatNum`、`rentLow/rentHigh`、`projectTel`、`districtName`。
-
-### 供应预告接口
-
-- **URL**：`POST https://zwdt.sh.gov.cn/smzy/shspacelife/bzf/getNotice`（**multipart/form-data**，字段 `params`）
-- **参数**：`params={"pageNo":1,"pageSize":100,"param":{"noticeId":""}}`
-- **响应**：同样两层结构；字段有 `noticeId`、`projectName`、`projectAddress`、`planRentLevel`（计划租金）、`planSupplyDate`（计划供应日）、`contact`（电话）、`orgName`（运营单位）、`introduction`（介绍）
-- 用于：心跳里的“供应预告”板块、**新增预告即时推送**、以及每日报表的预告表
-
----
-
-## 四、数据源二：明珠在线（pdrcgy.pudong.gov.cn）
-
-南康 GIS 房源平台，**需要登录**。
-
-- **接口**：`POST https://pdrcgy.pudong.gov.cn/api/rcaj/fwcx/getProjectAndHouse.html`
-- **鉴权**：`Cookie`（`JSESSIONID`+`SERVERID` 或 `remember-me`）**且** 头带 `x-csrf-token`（缺 → `403`）
-- **请求体**：JSON，关键 `"type":2`、`"page_param":{"PAGE":1,"LIMIT":500}`（一次取全）
-- **响应**：`project1/project2/project3` 为三种排序的同一批项目，**按 `projectId` 去重**；`xm_total` 为总数
-- **关键字段**：`projectId`、`villageProjectName`、`projectStatusName`（待供应/运营/在建）、`kzts`（可租套数）、`LOCATION`（地址）、`lxdh`（电话）、`releaseTime`
-
-### 登录与会话：全自动（无需手动更新 Cookie）
-
-该站会话（`JSESSIONID`）约 **40–60 分钟**就失效，保活无效。脚本用**自动登录 + remember-me 长期会话**解决：
-
-1. 会话失效时自动登录：
-   - 取登录页拿 CSRF → 取 `/captcha.jpg`
-   - 用 **ddddocr** 识别 **5 位数字验证码**（识别不到 5 位就换图重试，最多 12 次）
-   - 用页面里的 RSA 公钥加密密码 → `POST /login?z=1`（带 `remember-me=true`）
-2. 登录成功得到 **`remember-me` cookie**（Spring 记住我，约 **2 周**有效）。脚本**加密后**存进 `ssb_state.json`（密钥 = Secret `PD_ENC_KEY`）。即使 `JSESSIONID` 过期，服务器也会凭 remember-me 自动重建会话。
-3. remember-me 到期后自动重登，循环往复。
-
-> - 账号密码只存 Secret `PD_USER`/`PD_PASS`；会话用 `PD_ENC_KEY` 加密后才落仓库，**不会明文暴露**。
-> - 自动登录依赖第三方 OCR（ddddocr），属自动化登录手段，请自行斟酌。
-> - 首次运行建立基线，只报之后的新增/减少/改名。
-
----
-
-## 五、抓包（仅随申办换 Cookie / 接口变动时需要；Mac）
-
-> 明珠在线已自动登录，**不需要抓包**。
-
-### 1. 安装 mitmproxy
-```bash
-pip3 install mitmproxy    # 没有 pip 就用 python3 -m pip install mitmproxy
-```
-
-### 2. 生成证书（首次必须真正启动一次）
-```bash
-mitmdump -p 8080          # 看到 listening 后 Ctrl+C 退出
-```
-证书在 `~/.mitmproxy/mitmproxy-ca-cert.pem`。
-
-### 3. 信任证书
-```bash
-sudo security add-trusted-cert -d -r trustRoot \
-  -k /Library/Keychains/System.keychain \
-  ~/.mitmproxy/mitmproxy-ca-cert.pem
-```
-
-### 4. 启动代理（有 VPN 时用 upstream 转发）
-```bash
-mitmproxy -m upstream:http://127.0.0.1:7897 -p 8080
-```
-> 没有 VPN 就用 `mitmproxy -p 8080`。**别把 mitmproxy 设成 7897**（那是 VPN 端口）。
-
-### 5. 让 Mac 走代理
-系统设置 → 网络 → WiFi → 详细信息 → 代理，两项都指 `127.0.0.1:8080`（HTTP + HTTPS）。
-
-### 6. 抓随申办小程序
-Mac 版微信 → 随申办小程序 → 保障房页面 → 下拉刷新；在 mitmproxy 里找返回房源的请求（按 `f` 过滤，如 `~u bzf`）。
-
-### 7. 导出 / 转文本
-选中请求按 **`w`** 存成 `.flow`，再用 `dump_flow.py` 转文本：
-```bash
-python3 dump_flow.py /Users/你/ssb.flow      # 生成 ssb.flow.txt
-```
-在 txt 里找 `Cookie:` 行，取 `SESSION=...; shspace_auth_token=...` 即 `SSB_COOKIE`。
-
-### 8. 收尾
-关掉系统两个代理，mitmproxy 里 `Ctrl+C`。
-
----
-
-## 六、推送渠道
-
-### 企业微信群机器人（主渠道）
-1. `work.weixin.qq.com` 注册企业微信（个人也能注册）→ 下载 App 登录
-2. 建一个群（拉同事或微信小号）
-3. 进群 → 右上角 **···** → **群机器人** → 添加 → 复制 Webhook
-   （域名是 `qyapi.weixin.qq.com`，不是 `work.weixin.qq.com/wework_admin/...`）
-
-验证：
-```bash
-curl -X POST '你的Webhook' -H 'Content-Type: application/json' \
-  -d '{"msgtype":"text","text":{"content":"测试"}}'
-```
-
-### （可选）Server酱 → 普通微信
-1. `https://sct.ftqq.com` → 微信扫码登录 → 复制 SendKey（`SCT`/`sctp` 开头）→ 存 Secret `SERVERCHAN_SENDKEY`
-2. **免费版每天仅 5 条**，因此默认**心跳不发 Server酱**，只有“变动 / 关键字 / 异常”会发：
-
-| 消息 | 企业微信 | Server酱 |
-|---|---|---|
-| 变动 / 关键字新房源 | ✅ | ✅ |
-| 登录失效 / 抓取失败 | ✅ | ✅ |
-| 定时心跳 | ✅ | ❌（默认） |
-
-想让心跳也发 Server酱：设环境变量 `SERVERCHAN_HEARTBEAT=1`（注意额度）。
-
----
-
-## 七、部署到 GitHub Actions
-
-### 1. 仓库文件
-```
-Notify_Bot/
-├── ssb_monitor.py                  # 监控主程序
-├── dump_flow.py                    # 抓包 flow 转文本工具
-├── .github/workflows/monitor.yml   # Actions 任务
-└── README.md
-```
-
-### 2. 添加 Secrets
-仓库 → Settings → Secrets and variables → Actions：
-
-| 名称 | 值 |
-|---|---|
-| `WECOM_WEBHOOK` | 企业微信机器人 Webhook |
-| `SERVERCHAN_SENDKEY` | （可选）Server酱 SendKey |
-| `SSB_COOKIE` | 随申办 Cookie：`SESSION=...; shspace_auth_token=...` |
-| `PD_USER` | 明珠在线账号（手机号） |
-| `PD_PASS` | 明珠在线密码 |
-| `PD_ENC_KEY` | 会话加密密钥：`python3 -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"` |
-
-### 3. 手动测试
-仓库 → Actions → `ssb-monitor` → **Run workflow**。首次只建基线；勾选 **test** 可强制发一条心跳。
-
-### 4. 自动运行
-`.github/workflows/monitor.yml` 里 `cron: "*/5 * * * *"`。状态自动提交回仓库（`ssb_state.json`）。
-
-> ⚠️ 用**公开仓库**：Actions 免费不限量；私有仓库每月仅 2000 分钟，每 5 分钟会超额。
-
----
-
-## 八、让定时更可靠：外部定时器（重要）
-
-GitHub 自带 `schedule` **极不可靠**（官方不保证，延迟/漏跑常见，高频尤甚）。实测本仓库曾数小时不跑。因此用**外部定时服务**每 5 分钟主动触发（保留 `schedule` 兜底）。
-
-1. 建**细粒度 Token**：`Notify_Bot` → 权限 **Actions: Read and write**
-2. `https://cron-job.org` 注册 → Create cronjob：
-   | 项 | 值 |
-   |---|---|
-   | URL | `https://api.github.com/repos/TJiangF/Notify_Bot/actions/workflows/monitor.yml/dispatches` |
-   | Method | **POST** |
-   | Schedule | Every 5 minutes |
-   | Header | `Authorization: Bearer <Token>` |
-   | Header | `Accept: application/vnd.github+json` |
-   | Header | `Content-Type: application/json` |
-   | Body | `{"ref":"main"}` |
-
-3. TEST RUN 返回 **204** 即成功。
-
----
-
-## 九、日常维护
-
-### 改关键字 / 忽略名单 / 监控范围
-编辑 `ssb_monitor.py` 顶部：
-```python
-DISTRICT_ID = "14"                     # 浦东=14
-KEYWORDS = [...]                        # 需随申办关键字；可用环境变量 SSB_KEYWORDS 覆盖
-IGNORE = {"4594": "...", "3025": "..."} # 忽略名单：项目ID -> 名称
-```
-
-### 改频率 / 静默时段
-`ssb_monitor.py` 里 `HEARTBEAT_HOURS`、`in_quiet_hours()`；工作流里 `cron`。
-> 夜间（00:00–08:00）即使不推送，也会每 5 分钟请求一次保活——**不要把这个停掉**，否则会话会失效。
-
-### 失效怎么处理
-- **随申办**：会推送“登录信息已失效”，按第五节重新抓 Cookie，更新 `SSB_COOKIE`。
-- **明珠在线**：**全自动**，无需处理；只有自动登录也失败（如改密码）才推送提醒，届时更新 `PD_USER`/`PD_PASS`。
-
----
-
-## 十、本地测试（可选）
+| `SSB_COOKIE` | 随申办当前使用 Cookie |
+| `SSB_COOKIE2` | 随申办备用 Cookie；当前为空 |
+| `PD_USER` / `PD_PASS` | 明珠在线账号密码 |
+| `PD_ENC_KEY` | 明珠 remember-me 加密密钥 |
+| `SSB_STATE` | 状态文件路径 |
+| `SSB_REFRESH_SEC` | 公开报表页面自动刷新秒数，当前 `1800` |
+| `WECOM_WEBHOOK` / `SERVERCHAN_SENDKEY` | 推送渠道 |
+| `SSB_ADMIN_PASSWORD` / `SSB_ADMIN_PATH` | 管理后台密码和隐藏路径 |
+| `SSB_WEB_SECRET` | Session 签名密钥 |
+| `GEO_DAILY_LIMIT` | 地址/地理编码每日限额 |
+| `HX_PHOTO_COOKIE` | 户型图抓取辅助 Cookie |
+
+实际文件位于 `/opt/ssb-monitor/env.sysd`（systemd）和 `/opt/ssb-monitor/env.sh`（手动执行）。不要在仓库或聊天中明文提交 Cookie / 密码。
+
+### 4. 随申办 Cookie 失效处理
+
+查看状态：
 
 ```bash
-pip3 install requests cryptography        # 需要自动登录再加 ddddocr
-
-export WECOM_WEBHOOK='...'                 # 不设则只打印
-export SSB_COOKIE='SESSION=...; shspace_auth_token=...'
-export PD_USER='手机号'; export PD_PASS='密码'
-export PD_ENC_KEY='Fernet密钥'
-export SSB_STATE='ssb_state.json'
-
-python3 ssb_monitor.py --once              # 跑一次
-python3 ssb_monitor.py                     # 常驻循环（本地服务器/NAS）
+cat /opt/ssb-monitor/data/sb_account.json
+tail -40 /opt/ssb-monitor/monitor.log
 ```
 
----
+如果 `ok` 中当前账号为 `false`：
 
-## 十一、每日报表 + GitHub Pages 在线查看
+1. 重新抓取随申办 Cookie（见第四节）；
+2. 更新 `env.sysd` / `env.sh` 的 `SSB_COOKIE`；
+3. 保持 `SSB_COOKIE2=` 为空（单账号模式）；
+4. `systemctl restart ssb-monitor`；
+5. 等下一轮 5 分钟抓取后确认 `ok` 为 `true`。
 
-**在线网址**：**https://tjiangf.github.io/Notify_Bot/**
+### 5. 保活说明
 
-每天 **12:00** 后的首次运行会自动：
-
-1. `snapshot.py`：抓取**全部行政区**的随申办 + 明珠在线 + **供应预告**，存为 `data/YYYY-MM-DD.json`
-2. `report.py`：生成 `report.html`
-3. 随状态一起提交 → 触发 `.github/workflows/pages.yml` 自动部署到 Pages
-
-**对比方式**：报表对比「最新快照 vs 上一份快照」，即**今天 12:00 与昨天 12:00 的差异**（只需每天中午比较一次）。
-
-**报表内容**：
-- 概览卡片（随申办项目数/在线数、明珠在线项目数/可租数、**供应预告数**）
-- **随申办·供应预告**表（项目/计划供应日/租金/地址/电话/运营单位，新增标 🆕）
-- 随申办/明珠在线 按行政区统计
-- **变动明细**（新增/下架/增减/改名）
-- 全部房源明细（可按区勾选）
-- 逐日趋势
-
-> Pages 用 GitHub Actions 方式部署，只在 `report.html`/`data` 变化时重建（每天一次），不会被每 5 分钟的状态提交频繁触发。
+- 白天抓取频率高（每 5 分钟），天然完成保活。
+- 夜间 21:00–08:00 每 10 分钟抓取一次，仅用于保持会话和状态对比，不写公开报表。
+- 随申办没有自动登录，Cookie 被平台强制过期后必须手动更新；保活不能无限续期。
+- 明珠在线使用自动登录 + remember-me，不依赖随申办 Cookie。
 
 ---
 
-## 十二、常见问题
+## 十、本地测试
 
-**Q：Actions 报 SSL / 超时？** GitHub 在国外 IP，个别时候访问 gov 慢或被限；持续失败就改用国内服务器或家里常开设备跑。
+```bash
+cd /Users/tf/.ssb-dev
+python3 ssb_monitor.py --once      # 需先加载 env.sh / 设置环境变量
+python3 report.py                  # 生成 report.html（使用 data/ 快照）
+python3 monthly_report.py
+python3 monthly_pages.py
+```
 
-**Q：本地测试报 `CERTIFICATE_VERIFY_FAILED`？** 因为还开着 mitmproxy 系统代理。临时 `export REQUESTS_CA_BUNDLE="$HOME/.mitmproxy/mitmproxy-ca-cert.pem"`，或关掉系统代理。
-
-**Q：定时不跑 / 不准时？** GitHub cron 不可靠，务必配外部定时器（第八节）。
-
-**Q：明珠在线为什么会话老失效？** 服务器端约 40–60 分钟硬超时；已用 remember-me（约 2 周）+ 自动登录解决，无需手动干预。
-
-**Q：多久会因不活动被停？** GitHub 规定 60 天无提交活动停用定时任务；本脚本会持续提交状态，保持活动。
-
-**Q：合规吗？** 均为政府公开房源信息，低频个人查询（每 5 分钟一次请求）。请勿提高频率或用于批量抓取。
+依赖：`requirements.txt`；明珠验证码识别需要 `ddddocr`，PD 加密需要 `cryptography`。
