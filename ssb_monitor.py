@@ -79,7 +79,8 @@ QUIET_START, QUIET_END = 0, 8
 SCHED_START, SCHED_END, SCHED_EXTRA = 8, 19, {20, 21, 22, 0}
 SCHED_STEP = 20
 REPORT_START, REPORT_END = 8, 23
-DAY_START, DAY_END, DAY_STEP, NIGHT_STEP, BACKUP_PING_MIN, SWITCH_BACK_HOUR = 8, 20, 5, 20, 20, 0
+REPORT_STEP = 30
+DAY_START, DAY_END, DAY_STEP, NIGHT_STEP, BACKUP_PING_MIN, SWITCH_BACK_HOUR = 8, 21, 5, 20, 20, 0
 
 try:
     sys.path.insert(0, BASE_DIR)
@@ -108,9 +109,10 @@ try:
     SCHED_STEP = int(_c.get("sched_step", 20))
     SCHED_EXTRA = set(int(h) for h in _c.get("sched_extra_hours", [20, 21, 22, 0]))
     DAY_START = int(_c.get("day_start", 8))
-    DAY_END = int(_c.get("day_end", 20))
+    DAY_END = int(_c.get("day_end", 21))
     DAY_STEP = int(_c.get("day_step", 5))
-    NIGHT_STEP = int(_c.get("night_step", 20))
+    NIGHT_STEP = int(_c.get("night_step", 10))
+    REPORT_STEP = int(_c.get("report_step", 30))
     BACKUP_PING_MIN = int(_c.get("backup_ping_min", 20))
     SWITCH_BACK_HOUR = int(_c.get("switch_back_hour", 0))
     REPORT_START = int(_c.get("report_start", 8))
@@ -1620,7 +1622,7 @@ def run_once(report=False):
     save_state(state)
 
     if report:
-        write_report(cur_all, pd, notice, qnaj_ids, daily=(bj.hour == 12))
+        write_report(cur_all, pd, notice, qnaj_ids, daily=(bj.hour == 12 and bj.minute == 0))
 
 
 def is_day(bj):
@@ -1634,13 +1636,13 @@ def is_scheduled(bj):
 
 
 def is_report_time(bj):
-    """白天整点更新报表"""
-    return REPORT_START <= bj.hour <= REPORT_END and bj.minute == 0
+    """白天每 REPORT_STEP 分钟更新一次报表"""
+    return is_day(bj) and bj.minute % REPORT_STEP == 0
 
 
 def should_report(bj):
-    """白天整点写报表；夜间每个抓取点也写（保证夜间变动能生成报表）"""
-    return is_report_time(bj) or (not is_day(bj))
+    """仅白天按报表间隔写报表；夜间只保活，不更新报表。"""
+    return is_report_time(bj)
 
 
 def reload_schedule():

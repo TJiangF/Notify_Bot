@@ -28,7 +28,7 @@ import doortypes as DT  # noqa: E402
 ADMIN_PATH = os.environ.get("SSB_ADMIN_PATH", "/admin")
 ADMIN_PW = os.environ.get("SSB_ADMIN_PASSWORD", "change-me")
 SECRET = os.environ.get("SSB_WEB_SECRET", "please-change-this")
-AUTO_REFRESH = int(os.environ.get("SSB_REFRESH_SEC", "600"))
+AUTO_REFRESH = int(os.environ.get("SSB_REFRESH_SEC", "1800"))
 BJ = timezone(timedelta(hours=8))
 DATA_DIR = os.path.join(BASE, "data")
 VISITS_FILE = os.path.join(DATA_DIR, "visits.json")
@@ -542,7 +542,7 @@ def read_usage(path):
 
 
 def schedule_times(cfg):
-    ds = int(cfg.get("day_start", 8)); de = int(cfg.get("day_end", 20))
+    ds = int(cfg.get("day_start", 8)); de = int(cfg.get("day_end", 21))
     dstep = int(cfg.get("day_step", 5)) or 5
     nstep = int(cfg.get("night_step", 10)) or 10
     out = []
@@ -949,7 +949,7 @@ def render_dashboard(request, msg=""):
 
 <section>
 <h2>查询策略</h2>
-<div class="muted" style="margin-bottom:12px">查询策略按管理员账户配置执行：白天（{cfg.get('day_start',8)}:00–{cfg.get('day_end',20)}:00）每 {cfg.get('day_step',5)} 分钟、夜间每 {cfg.get('night_step',10)} 分钟全量抓取；备号每 {cfg.get('backup_ping_min',20)} 分钟 ping 保活；主号失效切备号，{cfg.get('switch_back_hour',0)}:00 尝试切回。可在【我的账号】调整。</div>
+<div class="muted" style="margin-bottom:12px">查询策略按管理员账户配置执行：白天（{cfg.get('day_start',8)}:00–{cfg.get('day_end',21)}:00）每 {cfg.get('day_step',5)} 分钟、夜间每 {cfg.get('night_step',10)} 分钟全量抓取；备号每 {cfg.get('backup_ping_min',20)} 分钟 ping 保活；主号失效切备号，{cfg.get('switch_back_hour',0)}:00 尝试切回；白天每 30 分钟更新公开报表，夜间只保活不更新报表。可在【我的账号】调整。</div>
 <form method="post" action="/admin/save">
 <div class="row">
   <div><label class="f">查询间隔（分钟）</label><input name="sched_step" value="{cfg.get('sched_step',20)}"></div>
@@ -1268,10 +1268,10 @@ def render_account(request, u):
     if u.get("role") == "admin":
         _qc = cfgmod.load()
         qs = f'''<h2 style="margin-top:22px">查询策略（管理员）</h2>
-<div class="muted" style="margin-bottom:8px">主号白天（{_qc.get("day_start",8)}:00–{_qc.get("day_end",20)}:00）每 {_qc.get("day_step",5)} 分钟全量抓取；夜间每 {_qc.get("night_step",10)} 分钟全量抓取；备号每 {_qc.get("backup_ping_min",20)} 分钟 ping 一次保活；主号失效自动切备号，到 {_qc.get("switch_back_hour",0)}:00 尝试切回主号。有变动时仍会推送/心跳/生成报表。</div>
+<div class="muted" style="margin-bottom:8px">主号白天（{_qc.get("day_start",8)}:00–{_qc.get("day_end",21)}:00）每 {_qc.get("day_step",5)} 分钟全量抓取；夜间每 {_qc.get("night_step",10)} 分钟全量抓取；备号每 {_qc.get("backup_ping_min",20)} 分钟 ping 一次保活；主号失效自动切备号，到 {_qc.get("switch_back_hour",0)}:00 尝试切回主号。白天每 30 分钟更新公开报表；夜间只保活，不更新报表。有变动时仍会推送/心跳。</div>
 <div class="row">
   <div><label class="f">白天开始（时）</label><input name="day_start" value="{_qc.get("day_start",8)}"></div>
-  <div><label class="f">白天结束（时，不含）</label><input name="day_end" value="{_qc.get("day_end",20)}"></div>
+  <div><label class="f">白天结束（时，不含）</label><input name="day_end" value="{_qc.get("day_end",21)}"></div>
   <div><label class="f">白天间隔（分钟）</label><input name="day_step" value="{_qc.get("day_step",5)}"></div>
 </div>
 <div class="row">
@@ -1515,7 +1515,7 @@ def account_save(request: Request, serverchan: str = Form(""), wecom: str = Form
         try:
             c = cfgmod.load()
             c["day_start"] = int(day_start or 8)
-            c["day_end"] = int(day_end or 20)
+            c["day_end"] = int(day_end or 21)
             c["day_step"] = max(1, int(day_step or 5))
             c["night_step"] = max(1, int(night_step or 10))
             c["backup_ping_min"] = max(1, int(backup_ping_min or 20))
