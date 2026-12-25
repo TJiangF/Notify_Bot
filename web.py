@@ -544,7 +544,7 @@ def read_usage(path):
 def schedule_times(cfg):
     ds = int(cfg.get("day_start", 8)); de = int(cfg.get("day_end", 20))
     dstep = int(cfg.get("day_step", 5)) or 5
-    nstep = int(cfg.get("night_step", 20)) or 20
+    nstep = int(cfg.get("night_step", 10)) or 10
     out = []
     for h in range(24):
         step = dstep if ds <= h < de else nstep
@@ -921,7 +921,7 @@ def render_dashboard(request, msg=""):
   <div class="card"><div class="k">今日独立 IP</div><div class="v">{uniq}</div></div>
   <div class="card"><div class="k">随申办 今日调用</div><div class="v">{sb_t.get('req',0)}<small> 请求</small></div><div class="s">{sb_t.get('rec',0)} 条记录</div></div>
   <div class="card"><div class="k">明珠在线 今日调用</div><div class="v">{pd_t.get('req',0)}<small> 请求</small></div><div class="s">{pd_t.get('rec',0)} 条记录</div></div>
-  <div class="card"><div class="k">今日查询点位</div><div class="v">{len(times)}</div><div class="s">白天 {cfg.get('day_step',5)} 分钟 / 夜间 {cfg.get('night_step',20)} 分钟（账户页可调）</div></div>
+  <div class="card"><div class="k">今日查询点位</div><div class="v">{len(times)}</div><div class="s">白天 {cfg.get('day_step',5)} 分钟 / 夜间 {cfg.get('night_step',10)} 分钟（账户页可调）</div></div>
 </div>
 
 <section>
@@ -949,7 +949,7 @@ def render_dashboard(request, msg=""):
 
 <section>
 <h2>查询策略</h2>
-<div class="muted" style="margin-bottom:12px">查询策略按管理员账户配置执行：白天（{cfg.get('day_start',8)}:00–{cfg.get('day_end',20)}:00）每 {cfg.get('day_step',5)} 分钟、夜间每 {cfg.get('night_step',20)} 分钟全量抓取；备号每 {cfg.get('backup_ping_min',20)} 分钟 ping 保活；主号失效切备号，{cfg.get('switch_back_hour',0)}:00 尝试切回。可在【我的账号】调整。</div>
+<div class="muted" style="margin-bottom:12px">查询策略按管理员账户配置执行：白天（{cfg.get('day_start',8)}:00–{cfg.get('day_end',20)}:00）每 {cfg.get('day_step',5)} 分钟、夜间每 {cfg.get('night_step',10)} 分钟全量抓取；备号每 {cfg.get('backup_ping_min',20)} 分钟 ping 保活；主号失效切备号，{cfg.get('switch_back_hour',0)}:00 尝试切回。可在【我的账号】调整。</div>
 <form method="post" action="/admin/save">
 <div class="row">
   <div><label class="f">查询间隔（分钟）</label><input name="sched_step" value="{cfg.get('sched_step',20)}"></div>
@@ -1268,14 +1268,14 @@ def render_account(request, u):
     if u.get("role") == "admin":
         _qc = cfgmod.load()
         qs = f'''<h2 style="margin-top:22px">查询策略（管理员）</h2>
-<div class="muted" style="margin-bottom:8px">主号白天（{_qc.get("day_start",8)}:00–{_qc.get("day_end",20)}:00）每 {_qc.get("day_step",5)} 分钟全量抓取；夜间每 {_qc.get("night_step",20)} 分钟全量抓取；备号每 {_qc.get("backup_ping_min",20)} 分钟 ping 一次保活；主号失效自动切备号，到 {_qc.get("switch_back_hour",0)}:00 尝试切回主号。有变动时仍会推送/心跳/生成报表。</div>
+<div class="muted" style="margin-bottom:8px">主号白天（{_qc.get("day_start",8)}:00–{_qc.get("day_end",20)}:00）每 {_qc.get("day_step",5)} 分钟全量抓取；夜间每 {_qc.get("night_step",10)} 分钟全量抓取；备号每 {_qc.get("backup_ping_min",20)} 分钟 ping 一次保活；主号失效自动切备号，到 {_qc.get("switch_back_hour",0)}:00 尝试切回主号。有变动时仍会推送/心跳/生成报表。</div>
 <div class="row">
   <div><label class="f">白天开始（时）</label><input name="day_start" value="{_qc.get("day_start",8)}"></div>
   <div><label class="f">白天结束（时，不含）</label><input name="day_end" value="{_qc.get("day_end",20)}"></div>
   <div><label class="f">白天间隔（分钟）</label><input name="day_step" value="{_qc.get("day_step",5)}"></div>
 </div>
 <div class="row">
-  <div><label class="f">夜间间隔（分钟）</label><input name="night_step" value="{_qc.get("night_step",20)}"></div>
+  <div><label class="f">夜间间隔（分钟）</label><input name="night_step" value="{_qc.get("night_step",10)}"></div>
   <div><label class="f">备号保活间隔（分钟）</label><input name="backup_ping_min" value="{_qc.get("backup_ping_min",20)}"></div>
   <div><label class="f">切回主号时间（时）</label><input name="switch_back_hour" value="{_qc.get("switch_back_hour",0)}"></div>
 </div>'''
@@ -1517,7 +1517,7 @@ def account_save(request: Request, serverchan: str = Form(""), wecom: str = Form
             c["day_start"] = int(day_start or 8)
             c["day_end"] = int(day_end or 20)
             c["day_step"] = max(1, int(day_step or 5))
-            c["night_step"] = max(1, int(night_step or 20))
+            c["night_step"] = max(1, int(night_step or 10))
             c["backup_ping_min"] = max(1, int(backup_ping_min or 20))
             c["switch_back_hour"] = int(switch_back_hour or 0)
             cfgmod.save(c)
