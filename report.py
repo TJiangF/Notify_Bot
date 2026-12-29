@@ -157,7 +157,8 @@ def esc(s):
 
 
 def amap_url(name, addr):
-    q = " ".join(p for p in [str(name or "").strip(), str(addr or "").strip()] if p)
+    # 只传具体地址（道路/门牌），不要把项目名称拼进去，避免高德搜不到
+    q = str(addr or "").strip()
     return ("https://uri.amap.com/search?keyword=" + quote(q) +
             "&city=" + quote("上海") + "&view=map&src=tfworks&coordinate=gaode&callnative=0")
 
@@ -1464,7 +1465,7 @@ function markMapMetro(lines, station){{
   if(rec) rec.textContent=found.length?('推荐：'+found.join('、')+(station?('（'+station+'）'):'')):'';
 }}
 function amapSearchUrl(name, addr){{
-  var q=((name||'')+' '+(addr||'')).trim();
+  var q=(addr||'').trim();
   return 'https://uri.amap.com/search?keyword='+encodeURIComponent(q)+'&city='+encodeURIComponent('上海')+'&view=map&src=tfworks&coordinate=gaode&callnative=0';
 }}
 function routeUrl(h, origin, fromName){{
