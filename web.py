@@ -46,6 +46,27 @@ _REPORT_CACHE_MAX = 16
 _DOOR_SEM = threading.BoundedSemaphore(4)
 _PHOTO_SEM = threading.BoundedSemaphore(4)
 _PD_PHOTO_SEM = threading.BoundedSemaphore(6)
+_API_RATE_LOCK = threading.Lock()
+_API_RATE = {}
+
+
+def _api_rate_ok(request, bucket, rate_per_sec, burst):
+    ip = _client_ip(request)
+    key = (bucket, ip)
+    now = time.monotonic()
+    with _API_RATE_LOCK:
+        tokens, last = _API_RATE.get(key, (float(burst), now))
+        tokens = min(float(burst), tokens + (now - last) * rate_per_sec)
+        if tokens < 1.0:
+            _API_RATE[key] = (tokens, now)
+            return False
+        _API_RATE[key] = (tokens - 1.0, now)
+        if len(_API_RATE) > 5000:
+            cutoff = now - 3600
+            for k, v in list(_API_RATE.items()):
+                if v[1] < cutoff:
+                    _API_RATE.pop(k, None)
+        return True
 
 app = FastAPI()
 app.add_middleware(SessionMiddleware, secret_key=SECRET)
@@ -272,6 +293,8 @@ def api_map_all(request: Request, src: str = "", metro: str = ""):
     u = _logged_user(request)
     if not u and not _is_admin(request):
         return {"ok": False, "need_login": True, "msg": "登录后即可使用智能找房"}
+    if not _api_rate_ok(request, "map_all", 0.3, 20):
+        return JSONResponse({"ok": False, "msg": "请求过于频繁，请稍后再试"}, status_code=429, headers={"Retry-After": "5"})
     srcs = {x.strip() for x in (src or "").split(",") if x.strip()}
     mlines = {x.strip() for x in (metro or "").split(",") if x.strip()}
     ssb_metro = {}
@@ -373,6 +396,8 @@ def api_doortypes(request: Request, projectId: str = ""):
     pid = (projectId or "").strip()
     if not pid.isdigit():
         return {"ok": False, "msg": "缺少项目ID"}
+    if not _api_rate_ok(request, "doortypes", 0.5, 40):
+        return JSONResponse({"ok": False, "msg": "请求过于频繁，请稍后再试"}, status_code=429, headers={"Retry-After": "5"})
     if not _DOOR_SEM.acquire(timeout=3.0):
         return JSONResponse({"ok": False, "msg": "请求过多，请稍后再试"}, status_code=429, headers={"Retry-After": "2"})
     try:
@@ -393,6 +418,8 @@ def api_doortype_photo(request: Request, fileId: str = ""):
     fid = (fileId or "").strip()
     if not re.match(r"^[0-9a-fA-F-]{36}$", fid):
         return Response(status_code=400)
+    if not _api_rate_ok(request, "doortype_photo", 1.0, 80):
+        return Response(status_code=429, headers={"Retry-After": "3"})
     if not _PHOTO_SEM.acquire(timeout=3.0):
         return Response(status_code=429, headers={"Retry-After": "2"})
     try:
@@ -414,6 +441,8 @@ def api_pdphoto(request: Request, path: str = ""):
     path = (path or "").strip()
     if not re.match(r"^\d+/[^/]+$", path):
         return Response(status_code=400)
+    if not _api_rate_ok(request, "pdphoto", 1.0, 80):
+        return Response(status_code=429, headers={"Retry-After": "3"})
     if not _PD_PHOTO_SEM.acquire(timeout=3.0):
         return Response(status_code=429, headers={"Retry-After": "2"})
     try:
