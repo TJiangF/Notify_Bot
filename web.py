@@ -1,6 +1,9 @@
 import os
 import sys
 import json
+import glob
+import time
+from collections import OrderedDict
 import uuid
 import math
 import html
@@ -11,7 +14,7 @@ import hashlib
 import requests
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, Request, Form, Query, UploadFile, File
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -37,6 +40,12 @@ USAGE_PD = os.path.join(DATA_DIR, "usage_pd.json")
 GEO_RATE_FILE = os.path.join(DATA_DIR, "georate.json")
 GEO_DAILY_LIMIT = int(os.environ.get("GEO_DAILY_LIMIT", "100"))
 _RATE_LOCK = threading.Lock()
+_REPORT_LOCK = threading.Lock()
+_REPORT_CACHE = OrderedDict()
+_REPORT_CACHE_MAX = 16
+_DOOR_SEM = threading.BoundedSemaphore(4)
+_PHOTO_SEM = threading.BoundedSemaphore(4)
+_PD_PHOTO_SEM = threading.BoundedSemaphore(6)
 
 app = FastAPI()
 app.add_middleware(SessionMiddleware, secret_key=SECRET)
@@ -364,10 +373,14 @@ def api_doortypes(request: Request, projectId: str = ""):
     pid = (projectId or "").strip()
     if not pid.isdigit():
         return {"ok": False, "msg": "缺少项目ID"}
+    if not _DOOR_SEM.acquire(timeout=3.0):
+        return JSONResponse({"ok": False, "msg": "请求过多，请稍后再试"}, status_code=429, headers={"Retry-After": "2"})
     try:
         rec = DT.ensure(pid)
     except Exception as e:
         return {"ok": False, "msg": f"获取失败：{type(e).__name__}"}
+    finally:
+        _DOOR_SEM.release()
     if not rec:
         return {"ok": False, "msg": "暂无户型数据"}
     return {"ok": True, "project": rec.get("project"), "doorTypes": rec.get("doorTypes")}
@@ -380,10 +393,14 @@ def api_doortype_photo(request: Request, fileId: str = ""):
     fid = (fileId or "").strip()
     if not re.match(r"^[0-9a-fA-F-]{36}$", fid):
         return Response(status_code=400)
+    if not _PHOTO_SEM.acquire(timeout=3.0):
+        return Response(status_code=429, headers={"Retry-After": "2"})
     try:
         data, mime = DT.photo(fid)
     except Exception:
         return Response(status_code=404)
+    finally:
+        _PHOTO_SEM.release()
     return Response(content=data, media_type=mime, headers={"Cache-Control": "private, max-age=604800"})
 
 
@@ -397,15 +414,20 @@ def api_pdphoto(request: Request, path: str = ""):
     path = (path or "").strip()
     if not re.match(r"^\d+/[^/]+$", path):
         return Response(status_code=400)
-    key = hashlib.md5(path.encode("utf-8")).hexdigest()
-    for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
-        p = os.path.join(PD_PHOTO_DIR, key + ext)
-        if os.path.exists(p) and os.path.getsize(p) > 0:
-            data = open(p, "rb").read()
-            mime, _ = DT._sniff(data)
-            return Response(content=data, media_type=mime,
-                            headers={"Cache-Control": "private, max-age=604800"})
-    return Response(status_code=404)
+    if not _PD_PHOTO_SEM.acquire(timeout=3.0):
+        return Response(status_code=429, headers={"Retry-After": "2"})
+    try:
+        key = hashlib.md5(path.encode("utf-8")).hexdigest()
+        for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+            p = os.path.join(PD_PHOTO_DIR, key + ext)
+            if os.path.exists(p) and os.path.getsize(p) > 0:
+                data = open(p, "rb").read()
+                mime, _ = DT._sniff(data)
+                return Response(content=data, media_type=mime,
+                                headers={"Cache-Control": "private, max-age=604800"})
+        return Response(status_code=404)
+    finally:
+        _PD_PHOTO_SEM.release()
 
 
 def _sync_mon():
@@ -559,30 +581,44 @@ def schedule_times(cfg):
 def index(request: Request, base: str = Query(None)):
     ip = request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
     bump_visit(ip)
-    cur = report.load_current()
-    snaps = report.load_snapshots()
-    if not snaps:
-        return HTMLResponse("<h3>暂无数据，等待首次刷新…</h3>")
-    options = [(s["date"], s["date"] + " 12:00") for s in sorted(snaps, key=lambda x: x["date"], reverse=True)]
-    cfg = cfgmod.load()
-    valid = {b for b, _ in options}
-    sel = base if (base in valid) else _pick_base(snaps, int(cfg.get("default_base_days", 1)))
-    prev = next((s for s in snaps if s["date"] == sel), snaps[-1])
     u = _logged_user(request)
     if u:
         U.record_visit(u["email"])
-    can_map = bool(u or _is_admin(request))
-    uname = (u.get("name") if u else ("admin" if _is_admin(request) else ""))
-    favs = (u.get("favorites") if u else []) or []
-    html = report.render_html(
-        cur, prev, snaps,
-        base_options=options, selected_base=sel,
-        cur_label=report.fmt_dt(cur.get("generated_at", "")),
-        base_label=sel + " 12:00",
-        auto_refresh=AUTO_REFRESH,
-        user_name=uname, can_map=can_map, logged_in=bool(u), favorites=favs,
-        is_admin=_is_admin(request), admin_url="/admin",
-    )
+    cfg = cfgmod.load()
+    is_admin = _is_admin(request)
+    can_map = bool(u or is_admin)
+    uname = (u.get("name") if u else ("admin" if is_admin else ""))
+    favs = tuple((u.get("favorites") if u else []) or [])
+    # 公共页和同一用户/基线共享缓存；并发首页请求只构建一次，避免同时加载全部快照造成内存峰值
+    key = (report.data_signature(), base or "", _now().strftime("%Y-%m-%d"),
+           cfg.get("default_base_days", 1), u.get("email") if u else "", uname,
+           can_map, favs, is_admin, AUTO_REFRESH)
+    with _REPORT_LOCK:
+        html = _REPORT_CACHE.get(key)
+        if html is not None:
+            _REPORT_CACHE.move_to_end(key)
+        else:
+            cur = report.load_current()
+            snaps = report.load_snapshots()
+            if not snaps:
+                return HTMLResponse("<h3>暂无数据，等待首次刷新…</h3>")
+            options = [(s["date"], s["date"] + " 12:00") for s in sorted(snaps, key=lambda x: x["date"], reverse=True)]
+            valid = {b for b, _ in options}
+            sel = base if (base in valid) else _pick_base(snaps, int(cfg.get("default_base_days", 1)))
+            prev = next((s for s in snaps if s["date"] == sel), snaps[-1])
+            html = report.render_html(
+                cur, prev, snaps,
+                base_options=options, selected_base=sel,
+                cur_label=report.fmt_dt(cur.get("generated_at", "")),
+                base_label=sel + " 12:00",
+                auto_refresh=AUTO_REFRESH,
+                user_name=uname, can_map=can_map, logged_in=bool(u), favorites=list(favs),
+                is_admin=is_admin, admin_url="/admin",
+            )
+            _REPORT_CACHE[key] = html
+            _REPORT_CACHE.move_to_end(key)
+            while len(_REPORT_CACHE) > _REPORT_CACHE_MAX:
+                _REPORT_CACHE.popitem(last=False)
     return HTMLResponse(html)
 
 

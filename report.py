@@ -28,13 +28,38 @@ def load_snapshots():
     return snaps
 
 
+_CURRENT_CACHE = {"sig": None, "data": None}
+
+
 def load_current():
     p = os.path.join(DATA_DIR, "current.json")
     if os.path.exists(p):
-        with open(p) as fh:
-            return json.load(fh)
+        try:
+            st = os.stat(p)
+            sig = (st.st_mtime_ns, st.st_size)
+            if _CURRENT_CACHE.get("sig") == sig and _CURRENT_CACHE.get("data") is not None:
+                return _CURRENT_CACHE["data"]
+            with open(p) as fh:
+                data = json.load(fh)
+            _CURRENT_CACHE["sig"] = sig
+            _CURRENT_CACHE["data"] = data
+            return data
+        except Exception:
+            pass
     snaps = load_snapshots()
     return snaps[-1] if snaps else {"ssb": [], "pd": [], "notice": [], "date": "", "generated_at": ""}
+
+
+def data_signature():
+    files = [os.path.join(DATA_DIR, "current.json")] + sorted(glob.glob(os.path.join(DATA_DIR, "20*.json")))
+    sig = []
+    for f in files:
+        try:
+            st = os.stat(f)
+            sig.append((os.path.basename(f), st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+    return tuple(sig)
 
 
 def by_id(items):

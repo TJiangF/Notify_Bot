@@ -2,6 +2,7 @@ import os
 import re
 import time
 import json
+import threading
 import requests
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -34,11 +35,32 @@ def cached(pid):
     return os.path.exists(_path(pid))
 
 
+_REC_LOCK = threading.Lock()
+_REC_CACHE = {}
+_REC_CACHE_MAX = 64
+_FETCH_LOCK = threading.Lock()
+_FETCH_MIN_INTERVAL = float(os.environ.get("SSB_DOOR_MIN_INTERVAL", "1.0"))
+_LAST_FETCH = 0.0
+_PHOTO_LOCK = threading.Lock()
+_PHOTO_MIN_INTERVAL = float(os.environ.get("SSB_DOOR_PHOTO_MIN_INTERVAL", "0.5"))
+_LAST_PHOTO = 0.0
+
+
 def load(pid):
+    pid = str(pid)
+    with _REC_LOCK:
+        if pid in _REC_CACHE:
+            return _REC_CACHE[pid]
     try:
-        return json.load(open(_path(pid)))
+        data = json.load(open(_path(pid)))
     except Exception:
         return None
+    if data is not None:
+        with _REC_LOCK:
+            if len(_REC_CACHE) >= _REC_CACHE_MAX:
+                _REC_CACHE.pop(next(iter(_REC_CACHE)))
+            _REC_CACHE[pid] = data
+    return data
 
 
 def project_sig(pid):
@@ -71,18 +93,46 @@ def fetch(pid, sig=None):
     out = {"project": d.get("project") or {}, "doorTypes": d.get("doorTypes") or [],
            "sig": sig, "fetched_at": int(time.time())}
     os.makedirs(CACHE_DIR, exist_ok=True)
-    json.dump(out, open(_path(pid), "w"), ensure_ascii=False)
+    tmp = _path(pid) + ".tmp"
+    json.dump(out, open(tmp, "w"), ensure_ascii=False)
+    os.replace(tmp, _path(pid))
+    with _REC_LOCK:
+        if len(_REC_CACHE) >= _REC_CACHE_MAX:
+            _REC_CACHE.pop(next(iter(_REC_CACHE)))
+        _REC_CACHE[pid] = out
     return out
 
 
+def _pace_fetch():
+    global _LAST_FETCH
+    wait = _FETCH_MIN_INTERVAL - (time.time() - _LAST_FETCH)
+    if wait > 0:
+        time.sleep(min(wait, 5.0))
+    _LAST_FETCH = time.time()
+
+
+def _pace_photo():
+    global _LAST_PHOTO
+    wait = _PHOTO_MIN_INTERVAL - (time.time() - _LAST_PHOTO)
+    if wait > 0:
+        time.sleep(min(wait, 5.0))
+    _LAST_PHOTO = time.time()
+
+
 def ensure(pid):
-    """有缓存且项目指纹未变 → 直接用缓存；否则重拉"""
+    """有缓存且项目指纹未变 → 直接用缓存；否则串行、限速后重拉"""
     pid = str(pid)
     c = load(pid)
     sig = project_sig(pid)
     if c is not None and (sig is None or c.get("sig") == sig):
         return c
-    return fetch(pid, sig)
+    with _FETCH_LOCK:
+        c = load(pid)
+        sig = project_sig(pid)
+        if c is not None and (sig is None or c.get("sig") == sig):
+            return c
+        _pace_fetch()
+        return fetch(pid, sig)
 
 
 def _mime(ext):
@@ -111,10 +161,20 @@ def photo(file_id):
             data = open(p, "rb").read()
             mime, _ = _sniff(data)
             return data, mime
-    r = requests.get(PHOTO, headers=_headers(), params={"doorTypeFileId": file_id}, timeout=30)
-    r.raise_for_status()
-    data = r.content
-    mime, ext = _sniff(data)
-    os.makedirs(IMG_DIR, exist_ok=True)
-    open(os.path.join(IMG_DIR, file_id + ext), "wb").write(data)
-    return data, mime
+    with _PHOTO_LOCK:
+        for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+            p = os.path.join(IMG_DIR, file_id + ext)
+            if os.path.exists(p):
+                data = open(p, "rb").read()
+                mime, _ = _sniff(data)
+                return data, mime
+        _pace_photo()
+        r = requests.get(PHOTO, headers=_headers(), params={"doorTypeFileId": file_id}, timeout=30)
+        r.raise_for_status()
+        data = r.content
+        mime, ext = _sniff(data)
+        os.makedirs(IMG_DIR, exist_ok=True)
+        tmp = os.path.join(IMG_DIR, file_id + ext + ".tmp")
+        open(tmp, "wb").write(data)
+        os.replace(tmp, os.path.join(IMG_DIR, file_id + ext))
+        return data, mime
