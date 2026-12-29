@@ -407,6 +407,7 @@ def pd_login():
 
 
 PD_HX_TTL = 6 * 3600
+PD_HXT_RECHECK_SEC = int(os.environ.get("PD_HXT_RECHECK_SEC", str(6 * 3600)))
 
 def _pd_img_ok(session, path):
     try:
@@ -542,7 +543,7 @@ def _pd_preload_images(paths):
 
 
 def _sync_pd_hxt(session, project_ids):
-    """仅在明珠项目集合变化时更新 hxt；图片静态落盘，之后只读本地。"""
+    """项目集合变化时拉新项目；空户型图项目定期复查，发现后续补图后更新并预下载。"""
     try:
         cache = json.load(open(PD_HXT_FILE))
     except Exception:
@@ -552,14 +553,27 @@ def _sync_pd_hxt(session, project_ids):
         return cache.get("data") or {}
     old_ids = cache.get("ids")
     old_data = cache.get("data") or {}
-    if old_ids == ids and old_data:
+    old_checked = cache.get("checked") if isinstance(cache.get("checked"), dict) else {}
+    now = time.time()
+    due = []
+    for pid in ids:
+        if pid not in old_data:
+            due.append(pid)
+        elif not old_data.get(pid) and now - float(old_checked.get(pid) or 0) >= PD_HXT_RECHECK_SEC:
+            due.append(pid)
+    if old_ids == ids and old_data and not due:
         return old_data
 
     data = {}
+    checked = {}
     fetched = 0
+    preload = []
+    reassess = set(due)
     for pid in ids:
-        if pid in old_data:
+        if pid not in reassess and pid in old_data:
             data[pid] = old_data[pid]
+            if pid in old_checked:
+                checked[pid] = old_checked[pid]
             continue
         try:
             r = session.get("https://pdrcgy.pudong.gov.cn/api/rcaj/getProjectDetail.html",
@@ -582,21 +596,26 @@ def _sync_pd_hxt(session, project_ids):
                 if path not in paths:
                     paths.append(path)
             data[pid] = paths
+            checked[pid] = time.time()
+            if paths:
+                preload.extend(paths)
             fetched += 1
         except Exception:
-            data[pid] = []
+            data[pid] = old_data.get(pid) or []
+            checked[pid] = time.time()
 
-    all_paths = []
+    if preload:
+        _pd_preload_images(preload)
+    all_paths = set()
     for paths in data.values():
-        all_paths.extend(paths)
-    _pd_preload_images(all_paths)
+        all_paths.update(paths)
 
     os.makedirs(os.path.dirname(PD_HXT_FILE), exist_ok=True)
     tmp = PD_HXT_FILE + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"ts": time.time(), "ids": ids, "data": data}, f, ensure_ascii=False)
+        json.dump({"ts": time.time(), "ids": ids, "data": data, "checked": checked}, f, ensure_ascii=False)
     os.replace(tmp, PD_HXT_FILE)
-    print(f"PD 户型图静态更新：项目 {len(ids)}，新拉项目 {fetched}，图片路径 {len(set(all_paths))}")
+    print(f"PD 户型图静态更新：项目 {len(ids)}，拉取/复查项目 {fetched}，图片路径 {len(all_paths)}")
     return data
 
 
