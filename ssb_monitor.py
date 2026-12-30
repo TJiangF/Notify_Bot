@@ -408,6 +408,7 @@ def pd_login():
 
 PD_HX_TTL = 6 * 3600
 PD_HXT_RECHECK_SEC = int(os.environ.get("PD_HXT_RECHECK_SEC", str(6 * 3600)))
+PD_HXT_FULL_RECHECK_SEC = int(os.environ.get("PD_HXT_FULL_RECHECK_SEC", str(24 * 3600)))
 
 def _pd_img_ok(session, path):
     try:
@@ -554,12 +555,16 @@ def _sync_pd_hxt(session, project_ids):
     old_ids = cache.get("ids")
     old_data = cache.get("data") or {}
     old_checked = cache.get("checked") if isinstance(cache.get("checked"), dict) else {}
+    old_ts = float(cache.get("ts") or 0)
     now = time.time()
     due = []
     for pid in ids:
         if pid not in old_data:
             due.append(pid)
-        elif not old_data.get(pid) and now - float(old_checked.get(pid) or 0) >= PD_HXT_RECHECK_SEC:
+            continue
+        last = float(old_checked.get(pid) or old_ts or 0)
+        interval = PD_HXT_FULL_RECHECK_SEC if old_data.get(pid) else PD_HXT_RECHECK_SEC
+        if now - last >= interval:
             due.append(pid)
     if old_ids == ids and old_data and not due:
         return old_data
@@ -572,8 +577,7 @@ def _sync_pd_hxt(session, project_ids):
     for pid in ids:
         if pid not in reassess and pid in old_data:
             data[pid] = old_data[pid]
-            if pid in old_checked:
-                checked[pid] = old_checked[pid]
+            checked[pid] = old_checked.get(pid) or old_ts or now
             continue
         try:
             r = session.get("https://pdrcgy.pudong.gov.cn/api/rcaj/getProjectDetail.html",
